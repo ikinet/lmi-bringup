@@ -1,0 +1,1136 @@
+diff --git a/.gitignore b/.gitignore
+index 9875120ea7bd..c9ff94fe2cc5 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -194,3 +194,8 @@ sphinx_*/
+ 
+ # bc language scripts (not LLVM bitcode)
+ !kernel/time/timeconst.bc
++# LMI local build outputs
++out/
++*.tmp
++__pycache__/
++*.py[cod]
+diff --git a/LMI-KERNEL-CHANGES-AND-FLASHING.md b/LMI-KERNEL-CHANGES-AND-FLASHING.md
+new file mode 100644
+index 000000000000..26642a32fa51
+--- /dev/null
++++ b/LMI-KERNEL-CHANGES-AND-FLASHING.md
+@@ -0,0 +1,158 @@
++# LMI（POCO F2 Pro / Redmi K30 Pro）内核改动 + Boot 打包刷机指南
++
++**日期**: 2026-09-14 ｜ **设备**: lmi (sm8250) ｜ **当前运行**: v8（7.3.0-rc2-lmi-release+ #5）
++**整理环境**: Orange Pi 5 Plus（`orangepi5-plus`）工作区
++
++---
++
++## 0. 速览
++
++- **内核源码**: `/home/jin/Downloads/lmi-kernel-upgrade/src`（git，master 分支，HEAD `b9f6fd7f2820`）
++- **构建**: `KERNEL_PROFILE=release bash lmi/scripts/build-kernel.sh`（增量 2~5 分钟）
++- **打包脚本**: `~/Downloads/lmi-armada/scripts/` 下的 `build-v6.py` / `build-v7.py` / `build-v8.py`
++- **刷入**: 设备上 `dd` 到 `/dev/disk/by-partlabel/boot` + 读回 sha256 校验（手机内现成脚本 `/root/lmi-boot/flash-v8.sh`）
++- **当前 v8 镜像**: `boot-mainline-lmi-v8-k73-usbeth.img`，sha256 `35e43d3d…`（28,286,976 B）
++
++---
++
++## 1. 内核源码位置与构建
++
++- **路径**: `/home/jin/Downloads/lmi-kernel-upgrade/src`
++- **仓库**: fork `ccc007ccc/linux-sm8250-xiaomi-lmi`（origin）＋ 主线 `torvalds/linux`
++- **基线**: fork master ⊕ torvalds/master@`22098763a10d`（7.3-rc2 时期主线）→ 合并提交 `8b2adedc7a84`（解决 4 处冲突：mhi/pci_generic.c、ov13b10.c、camss-csid-gen2.c、lpass-wsa-macro.c）
++- **构建环境**:
++  - clang 18 + LLD 18（LLVM=1）；`~/.local/bin/ld.lld` → `/usr/lib/llvm-18/bin/ld.lld` 的 shim
++  - 配置片段：`lmi/configs/m1.config`（基础）＋ `lmi/configs/m1-release.config`
++  - `CONFIG_INITRAMFS_SOURCE` 已置空（本地构建不用内嵌 initramfs；ramdisk 在 boot 镜像里自带）
++- **构建命令**（在 src 目录）:
++  ```sh
++  export PATH="$HOME/.local/bin:$PATH"
++  KERNEL_PROFILE=release JOBS=$(nproc) bash lmi/scripts/build-kernel.sh
++  ```
++- **产物**:
++  - `out/m1-release/arch/arm64/boot/Image.gz`
++  - `out/m1-release/arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb`
++- **日志**: `~/Downloads/lmi-kernel-upgrade/logs/build-*.log`
++
++---
++
++## 2. 内核改动总结
++
++（相对 fork 原始 master；从旧到新）
++
++| # | commit | 类型 | 内容 |
++|---|--------|------|------|
++| 1 | `1702a52b886c` | 适配 | 7.3 主线适配：panel 驱动迁移 `devm_drm_panel_alloc()` / `drm_of_get_panel_orientation()`；m1.config `INITRAMFS_SOURCE` 置空 |
++| 2 | `dfb6c373f63a` | 音频 | `wcd-mbhc-v2.c`：LINEOUT 移除时**同时清 HEADPHONE 位** —— 修"拔耳机后扬声器被锁死"（HP 位残留 → Headphone Jack 卡在 on） |
++| 3 | `11fa3f809b7d` | 音频 | `wcd-mbhc-v2.c`：LINEOUT（"线路输出"类插头）上报时**同时置 HEADPHONE 位** —— 让这类插头对用户态暴露为可用耳机端口（修"插耳机不切换"） |
++| 4 | `418d18d700c7` | DTS/USB | sm8250-xiaomi-lmi.dts：typec connector 增加 `vbus-supply = <&pm8150b_vbus>` —— USB 主机(OTG)模式使能 VBUS 供电（此前 fallback dummy regulator → 外设枚举后无法工作） |
++| 5 | `f5d2a51d3d21` | 配置 | m1.config：内置 USB 网卡驱动（RTL8152/8153/8156、AX88179、CDC ECM/NCM、SMSC95XX、USBNET） |
++| 6 | `e73f77bf8d47` | 配置 | m1.config：内置 USB 串口（CH341/CP210x/FTDI/PL2303）＋ UAS（USB 存储） |
++| 7 | `b9f6fd7f2820` | 配置 | m1.config：内置游戏手柄驱动（JOYSTICK/XPAD+FF/BETOP_FF/SONY/PLAYSTATION/NINTENDO/STEAM/JOYDEV） |
++
++**背景说明**：
++- 本构建**不产内核模块**（设备 `/lib/modules` 里没有对应内核目录）—— 所有要用的驱动必须 `=y` 编进去；第 5~7 条均为此。
++- 音频两条补丁机制：驱动用 `hph_status` 累积上报 jack 位；"线路输出"（高阻插头）与"耳机"两种判定会互相残留。两条补丁分别处理"清理"与"暴露"，配合后：插拔干净、且被误判为线路输出的插头也能当耳机正常使用。
++
++---
++
++## 3. Boot 镜像打包（可正常刷入的方法）
++
++### 3.1 镜像结构（lmi ABL 所需：Android bootimg v2，page=4096）
++
++```
++[ header 4096B ]
++[ kernel 段 (Image.gz) ]   → 用 0 填充到 4096 对齐
++[ ramdisk 段 ]             → 用 0 填充到 4096 对齐
++[ dtb 段 ]                 → 用 0 填充到 4096 对齐（即文件末尾）
++```
++
++- **关键头部字段**（小端 u32）：
++  - `kernel_size` @ **0x08**
++  - `ramdisk_size` @ **0x10**
++  - `dtb_size` @ **0x670** ← 本平台 ABL 实际读取的字段
++  - `id` @ 0x1C（8B）：保持原值即可（实测 ABL 不校验；v3 改 ramdisk 未更新 id 也能启动）
++  - `page_size` @ 0x24 = 4096
++- **铁律**：替换 kernel 或 dtb 段后，必须同步对应 size 字段！
++  - 事故记录：v4 = 新 kernel + 新 dtb，但 `dtb_size` 未更新（128572 vs 实际 128807）→ ABL 拒收 → 直接落入 fastboot；v5 仅修 2 个字节即恢复启动。
++- ramdisk 段 = v3 的 busybox 菜单版（keep-acm 改动），一直沿用未变。
++
++### 3.2 打包脚本
++
++位于 `~/Downloads/lmi-armada/scripts/`：
++
++| 脚本 | 作用 |
++|------|------|
++| `build-v5-dtbsizefix.py` | v4→v5：只修正 `dtb_size` 字段（128572→128807） |
++| `build-v6.py` | v5→v6：替换 kernel 段（音频补丁版）+ 同步 `kernel_size` |
++| `build-v7.py` | v6→v7：替换 dtb 段（vbus-supply）+ 同步 `dtb_size` |
++| `build-v8.py` | v7→v8：替换 kernel 段（USB/手柄驱动版）+ 同步 `kernel_size` |
++
++**通用逻辑**（以"上一版可用镜像"为基底，最安全）：
++1. 解析：读头部 size 字段，按 4096 对齐公式推算各段偏移
++2. 提取需保留的段（ramdisk 等）
++3. 替换目标段（新 `Image.gz` / 新 dtb）
++4. 更新头部 size 字段（`0x8` / `0x670`）
++5. 按对齐规则重新拼接
++6. **reparse 校验**：断言各段与源数据逐字节一致、字段正确、总大小 = 末段对齐值（脚本内 assert，全部通过才输出文件）
++7. 打印 sha256；归档到 `images/`，写 MANIFEST
++
++### 3.3 刷入设备
++
++**A. 从运行中的系统（推荐，已验证多次）**：
++```sh
++# 设备 root shell：
++dd if=/root/lmi-boot/<image>.img of=/dev/disk/by-partlabel/boot bs=1M conv=fsync && sync
++blockdev --flushbufs /dev/disk/by-partlabel/boot
++# 读回校验（块数 = 文件字节数 / 4096；注意用动态值，别写死！）：
++dd if=/dev/disk/by-partlabel/boot bs=4096 count=$(( $(stat -c %s <image>) / 4096 )) | sha256sum
++# 输出必须等于镜像 sha256 → reboot
++```
++- 设备路径：`/dev/disk/by-partlabel/boot`（= `/dev/sde50`）；TWRP 下是 `/dev/block/by-name/boot`
++- 现成脚本：`/root/lmi-boot/flash-v8.sh`（sha 自检 + 写入 + 读回校验）
++
++**B. TWRP 应急**（系统无法启动时）：`adb push` 镜像到 /sdcard → dd 到 `/dev/block/by-name/boot` → 读回校验 → 重启。
++
++### 3.4 回滚
++
++- 手机 `/root/lmi-boot/` 保留：v3、v4、v6、v7、v8 镜像 + v5（boot-v5-rollback.img）+ 各版 `flash-vX.sh` / `rollback-vX.sh` 脚本
++- 回滚 = dd 写回 + 读回校验 + 重启（< 1 分钟）
++
++---
++
++## 4. 版本/镜像清单（`~/Downloads/lmi-armada/images/`）
++
++| 版本 | 文件 | 要点 | 状态 |
++|------|------|------|------|
++| v3 | boot-mainline-lmi-fwfixed-audio-v3.img | 已知可启动基线 | 回滚保底 |
++| v5 | boot-mainline-lmi-v5-k73-dtbsizefix.img | `891849ef…`；dtb_size 修复，首个成功启动的 7.3 | 已刷（已退役） |
++| v6 | boot-mainline-lmi-v6-k73-audiofix.img | `e5af2eb5…`；音频双补丁 | 已刷（已退役） |
++| v7 | boot-mainline-lmi-v7-k73-usbhost.img | `d6e1e822…`；USB host/VBUS | 已刷（已退役） |
++| v8 | boot-mainline-lmi-v8-k73-usbeth.img | `35e43d3d…`；网卡+串口+UAS+手柄驱动 | ✅ 当前运行 |
++
++（全量 sha256 见 `images/*.MANIFEST.txt` 与 `checksums.sha256`）
++
++---
++
++## 5. 下次怎么改（操作流程）
++
++1. 改内核源码（或 `lmi/configs/m1.config`）→ git 提交
++2. 重建：`KERNEL_PROFILE=release bash lmi/scripts/build-kernel.sh`（增量 2~5 分钟）
++3. 打包新版：参考 `build-v8.py` 写 `build-v9.py`（替换对应段 + 同步 size 字段 + reparse 校验）
++4. 推手机 `/root/lmi-boot/` → 写 `flash-v9.sh`（**读回块数用动态值**）→ dd + 读回校验 → 重启
++5. 归档：更新 `images/` 清单与 MANIFEST
++
++---
++
++## 6. 常见问题：为什么驱动全用 =y、不用内核模块？
++
++- **内核其实支持模块**（`CONFIG_MODULES=y`），但**本构建从不产模块**：构建脚本只编 `Image.gz` + `.dtb`（`make … Image.gz qcom/sm8250-xiaomi-lmi.dtb`），不跑 `make modules` → 产物中 0 个 `.ko`；配置里虽有约 1300 个 `=m` 选项，实际等同"不存在"（沉默的 =m）。所以新增驱动必须写 `=y`。
++- **设备上没有模块落脚点**：手机 `/lib/modules/` 里没有 `7.3.0-rc2-lmi-release+/` 目录（只有旧 Fedora 内核的 7.2.3），也无对应 depmod 元数据 —— 即使编出 .ko 也没有标准加载路径。
++- **设计取舍**：关键驱动必须内置（显示/存储/USB 要早于 rootfs 挂载工作）；"一个 boot 镜像 = 内核侧全部状态" → 刷机/回滚都是一步（dd + 读回校验）。若走模块化，每次改内核要"刷 boot + 同步 /lib/modules + depmod"两步走，漏一步或版本错位 = "能启动但驱动全丢"的半坏状态，更难排查。
++- **改造成本对比**：改动多为配置级，模块化省不了多少编译时间（增量全编 2~5 分钟）；现阶段坚持全 `=y`。将来若需模块化（驱动多到镜像放不下/实验驱动多）：非关键驱动改 `=m` + 构建脚本加 `make modules` 与 `modules_install` + 刷机流程加"rsync 模块树 + depmod -a"自动化步骤；核心驱动保持 `=y`。
++
++## 附：相关文档
++
++- `~/Downloads/lmi-armada/docs/lmi-kernel-7.3-upgrade-result-2026-09-14.md`（升级过程与排障记录）
++- `~/Downloads/lmi-armada/README.md` / `INSTALL.md`（整机安装与工具）
++- 本文件副本：`~/Downloads/lmi-armada/docs/lmi-kernel-changes-and-flashing-2026-09-14.md`
+diff --git a/README.md b/README.md
+new file mode 100644
+index 000000000000..d8cedd8f005d
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,87 @@
++# linux-sm8250-xiaomi-lmi
++
++> 100% AI 编写：本文档由 AI 生成和整理。
++
++这是 Redmi K30 Pro / POCO F2 Pro（代号 `lmi`，Qualcomm SM8250 / Snapdragon 865）的主线 Linux 内核适配仓库。
++
++目标是让普通 Linux 发行版 rootfs 尽量保持纯净，把硬件适配放在内核、DTS、initramfs 和必要支持层中完成，而不是长期依赖发行版 rootfs hack。
++
++## 当前状态
++
++当前适配已经能从手机 UFS 上的 Linux rootfs 启动，通过 initramfs 菜单选择系统或维护入口，并进入 Ubuntu 26.04 Server。release 配置面向日常发行版和小型服务器场景，已经补齐 Docker、nftables/iptables、cgroup v2、overlayfs、zram、常见文件系统和网络能力。
++
++当前主要验证组合：
++
++- 设备：Redmi K30 Pro / POCO F2 Pro，代号 `lmi`。
++- 系统：Ubuntu 26.04 Server arm64 rootfs。
++- 启动：Android boot image + copydown bootshim + 内嵌 initramfs + UFS rootfs。
++- rootfs：推荐 `/dev/sda34`，标签 `ubuntu-rootfs`。
++- 刷写：使用 fastboot 刷入 boot 分区。
++
++这仍是进行中的主线适配项目，不是完整量产手机 ROM。硬件状态以实机验证为准。
++
++## 先读什么
++
++| 需求 | 文档 |
++| --- | --- |
++| 只想使用现有 boot 跑 Linux rootfs | [`lmi/docs/USAGE.md`](lmi/docs/USAGE.md) |
++| 想自己编译内核并打包 boot | [`lmi/docs/BUILD_AND_PACKAGING.md`](lmi/docs/BUILD_AND_PACKAGING.md) |
++| 想看哪些硬件能用 | [`lmi/HARDWARE_SUPPORT.md`](lmi/HARDWARE_SUPPORT.md) |
++| 想看适配细节和历史诊断 | [`lmi/ADAPTATION_NOTES.md`](lmi/ADAPTATION_NOTES.md) |
++| 想看 lmi 文档目录 | [`lmi/docs/README.md`](lmi/docs/README.md) |
++
++上游 Linux 通用说明仍保留在仓库根目录的 `README` 和 `Documentation/` 中；本仓库新增的 lmi 文档只描述这台设备的编译、启动和硬件适配。
++
++## 仓库内容
++
++| 路径 | 用途 |
++| --- | --- |
++| `arch/arm64/boot/dts/qcom/` | SM8250 与 lmi 设备树。 |
++| `drivers/` | lmi bring-up 中涉及的主线驱动改动。 |
++| `lmi/configs/` | lmi 内核配置片段，包含 debug/release 配置。 |
++| `lmi/scripts/build-kernel.sh` | lmi 内核构建入口。 |
++| `lmi/HARDWARE_SUPPORT.md` | 当前硬件支持状态矩阵。 |
++| `lmi/ADAPTATION_NOTES.md` | 深度适配记录、非致命日志说明和历史诊断。 |
++| `lmi/docs/` | 面向使用者和构建者的教程。 |
++
++## 本地工具输入
++
++主流程文档集中放在本仓库，但完整启动链路会引用同一工作区中的相邻工具仓库：
++
++| 本地仓库 | 用途 |
++| --- | --- |
++| `sm8250-xiaomi-lmi-initramfs` | 早期启动、rootfs 自动发现、启动菜单、维护入口和 USB ACM 交接。 |
++| `sm8250-xiaomi-lmi-boot` | Android boot image 打包、copydown bootshim、manifest 生成和 fastboot 辅助脚本。 |
++| `sm8250-xiaomi-lmi-rootfs` | Ubuntu/Fedora rootfs 构建和 ext4 镜像辅助脚本。 |
++
++这些仓库是本地构建输入和工具来源；面向用户的主教程以本仓库 `lmi/docs/` 为准。
++
++## 快速编译
++
++假设工作区路径为 `/home/ccc007/Android/Kernel/lmi`：
++
++```sh
++KERNEL_PROFILE=release /home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/lmi/scripts/build-kernel.sh
++```
++
++主要输出：
++
++```text
++/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/out/m1-release/arch/arm64/boot/Image.gz
++/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/out/m1-release/arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb
++```
++
++完整编译、initramfs 更新、boot 打包和 manifest 检查见 [`lmi/docs/BUILD_AND_PACKAGING.md`](lmi/docs/BUILD_AND_PACKAGING.md)。
++
++## 使用边界
++
++本仓库只保存内核源码、DTS、配置片段、适配脚本和文档，不保存以下内容：
++
++- 生成的 boot image。
++- rootfs 镜像或 rootfs tar 包。
++- 原厂 MIUI 镜像。
++- 从原厂 boot/vendor/firmware 中提取的 stock DTB 或 firmware blob。
++- 设备分区备份、抓取日志、本地 Wi-Fi/SSH 配置、密钥或密码。
++- 本地构建缓存和临时输出。
++
++boot 打包流程会引用本地捕获的 stock DTB / stock kernel DTB。包含这类输入的生成 boot image 不默认具备公开再分发条件；如果要发布二进制，必须先单独核对 manifest 和许可边界。
+diff --git a/lmi/ADAPTATION_NOTES.md b/lmi/ADAPTATION_NOTES.md
+new file mode 100644
+index 000000000000..946527a0e809
+--- /dev/null
++++ b/lmi/ADAPTATION_NOTES.md
+@@ -0,0 +1,171 @@
++# lmi 主线适配备注
++
++> 100% AI 编写：本文档由 AI 生成和整理。
++
++本文件只保留 Redmi K30 Pro / POCO F2 Pro (`lmi`) 主线 Linux 适配的全局状态、关键坑点和跨子系统摘要。过长的单专题 bring-up 记录已拆分，避免主记录成为上下文炸弹。
++
++面向使用者的硬件状态见 [HARDWARE_SUPPORT.md](HARDWARE_SUPPORT.md)，摄像头适配见 [CAMERA_BRINGUP.md](CAMERA_BRINGUP.md)，基带适配见 [MODEM_BRINGUP.md](MODEM_BRINGUP.md)，编译和刷写教程见 [docs/](docs/)。
++
++## 当前基线
++
++- 设备：Redmi K30 Pro / POCO F2 Pro，代号 `lmi`，Qualcomm SM8250 / Snapdragon 865。
++- 启动：Android boot image -> copydown bootshim -> Linux `Image.gz` + runtime DTB -> 内嵌 initramfs -> UFS rootfs。
++- 当前主验证系统：Ubuntu 26.04 Server arm64 rootfs，推荐 `/dev/sda34` / `LABEL=ubuntu-rootfs`。
++- 适配边界：普通发行版 rootfs 尽量保持纯净，硬件适配优先放在内核、DTS、initramfs 和必要支持层中。
++- 测试刷写边界：开发阶段优先 `fastboot boot` 临时启动，不写 boot 分区；lmi 当前流程是先在设备上 `systemctl --no-wall --reboot-argument=bootloader reboot`，再用 Windows `fastboot.exe boot ...img`。
++- 固件边界：stock/signed firmware 只放 ignored/local firmware 路径，不提交到源码仓库，不发布包含未公开固件的制品。
++
++## 阅读导航
++
++| 主题 | 记录位置 |
++| --- | --- |
++| 全局 bring-up 摘要 / warning 判定 | 本文件 |
++| 摄像头 / OV13B10 / CAMSS / Venus | [CAMERA_BRINGUP.md](CAMERA_BRINGUP.md) |
++| SDX55M / X55 5G 基带 | [MODEM_BRINGUP.md](MODEM_BRINGUP.md) |
++| 用户可见硬件状态 | [HARDWARE_SUPPORT.md](HARDWARE_SUPPORT.md) |
++| 构建、boot、发布说明 | [docs/](docs/) |
++
++## 判定规则
++
++- 已验证核心功能可用、不会阻塞启动或当前目标场景的问题，记录为非致命提示。
++- 记录内容只保留：日志关键字、含义、当前影响、后续处理条件。
++- 如果提示开始影响启动、设备枚举、挂载、显示、输入、网络或稳定性，必须从“已解释 warning”升级为待修复问题。
++- 单专题长日志不要继续堆在本文档；新专题需要独立 `*_BRINGUP.md`，主文档只放摘要和链接。
++
++## UFS / userdata
++
++当前状态：UFS 已作为 Ubuntu 控制台阶段的稳定基线使用。`ufshcd-qcom` 能绑定，UFS PHY 正常，`sda1` 到 `sda34` 能枚举；当前 `/dev/sda34` 已作为 Ubuntu rootfs 使用，initramfs 能挂载后 `switch_root`。
++
++已解释 warning：
++
++- `freq-table-hz property not specified`：当前主线 SM8250 UFS 节点使用 `operating-points-v2`，不要为了消日志补 deprecated `freq-table-hz`。
++- `vdd-hba-supply regulator ... assuming enabled`：host controller regulator 是可选项；当前通过 UFS PHY GDSC、`vcc`、`vccq`、`vccq2` 建模供电，不能把 downstream 的 GDSC 伪装成 regulator。
++- `WB buf lifetime is exhausted 0x0B`：来自 UFS 设备自身 WriteBooster lifetime 状态；当前不影响读写和挂载。
++
++后续只有在 UFS 频率、性能、错误计数或挂载稳定性出现问题时再处理。
++
++## Display / Samsung AMS667UU01
++
++当前状态：AMS667UU01 已能通过 MSM DRM/DPU/DSI 显示 fbcon 控制台。默认使用大字体和横向 fbcon：`fbcon=font:TER16x32 fbcon=rotate:1`。DRM 节点、DSI connector、backlight 节点均能出现；panel 驱动已暴露 60 Hz 和 77 Hz mode。
++
++关键结论：
++
++- 启动早期白屏/条纹已通过 lmi 专用 bootshim 在跳入 Linux 前拉低 GPIO46 panel reset 解决；不要移植到通用 SM8250 bootshim。
++- 显示接管期间 `arm-smmu ... iova=0x9c... SID=0x820/0xc20` 属于 bootloader splash/continuous framebuffer handoff 问题；当前 DRM fbdev、backlight 和控制台正常，暂非致命。
++- `disp_cc_mdss_pclk0_clk_src: rcg didn't update its configuration` 和 `dsi_err_worker: status=5` 暂不阻塞 panel 初始化；若后续出现闪屏、黑屏、ESD 恢复或 mode switch 异常再处理。
++- HBM/FOD/DC dimming/doze/gamma/ESD GPIO51 等 Android 私有扩展尚未完整主线化，不影响基础显示。
++
++## GPU / Adreno A650 / Freedreno
++
++当前状态：SM8250 Adreno A650 走主线 DRM/MSM/Freedreno 路径。lmi DTS 启用 SoC `&gmu`、`&gpu`，并把 `&gpu_zap_shader` 指到设备匹配的 local firmware path。验证中过 `/dev/dri/renderD128`、GMU firmware、`eglinfo -B` 和 `kmscube`。
++
++关键结论：
++
++- `adreno ... supply vdd/vddcx not found, using dummy regulator` 当前非致命；GPU 电源主要通过 GPUCC GDSC、RPMh power domains、GMU 和 OPP 建模。不要为消日志添加假 regulator。
++- A650 zap firmware 必须使用设备可接受的 signed MDT + split 段。通用 firmware 曾导致初始化失败；local blobs 不提交。
++- 若以后模块化 DRM/MSM，需要同步 modules/install、firmware 和 initramfs/rootfs 路径。
++
++## Power / PM8150B charger / fuel-gauge
++
++当前状态：PM8150B Type-C/TCPM/VBUS、SMB5 charger 和 gen4 fuel-gauge 已接通。`/sys/class/power_supply` 出现 `pm8150b-charger`、`qcom-battery` 和 TCPM supply；PD 输入和普通 5V 输入均做过验证。
++
++关键结论：
++
++- 当 `CONFIG_CHARGER_QCOM_SMB2=y` 和 `CONFIG_BATTERY_QCOM_FG=y` 为 built-in 时，ADC provider 也必须 built-in：`CONFIG_QCOM_VADC_COMMON=y`、`CONFIG_QCOM_SPMI_ADC5=y`、`CONFIG_QCOM_SPMI_ADC_TM5=y`。
++- `pm8150b-charger` 输入电压/电流上报应按 USB online 读取 IIO，不应绑定到电池是否处于 `Charging`。
++- 当前内核暴露标准 `charge_behaviour` 和 `input_current_limit`；长期插电服务器策略由 `lmi-power` 支持层实现，默认 75% 停充、70% 恢复，温度策略优先。
++- 这不是硬件旁路供电，也不覆盖 Xiaomi 私有快充/充电泵完整支持。
++
++## USB / Type-C / ACM 调试
++
++当前状态：PM8150B Type-C、DWC3 QCOM glue、USB HS PHY 和 configfs ACM gadget 可支撑 Ubuntu 控制台调试。initramfs 创建 ACM gadget，Windows 侧枚举为 COM 口，Ubuntu 中提供 `/dev/ttyGS0` 登录。
++
++关键结论：
++
++- `qcom,pmic-typec ... isr: tx_sig` 当前是 Type-C 控制器工作日志，非致命。
++- `qcom-pon` reboot reason 已验证可让 `reboot bootloader` / `reboot recovery` 进入对应模式；保持 `CONFIG_POWER_RESET_QCOM_PON=y`。
++- 当前 fastboot 测试仍推荐从系统内用 `systemctl --no-wall --reboot-argument=bootloader reboot` 进入 bootloader，再跑 Windows `fastboot.exe boot`。
++
++## Touchscreen / FocalTech FT3518
++
++当前状态：FT3518 走硬件 `i2c13` / GENI I2C 路径。`gpi_dma1` 使用 downstream 对应的 `qcom,gpi-ee-offset = <0x6000>` 后，不再出现 GPI DMA allocate timeout；`/dev/input/event0` 可用。
++
++关键结论：
++
++- `input: generic ft5x06 (48)` 只是通用 FocalTech 识别名，不影响触摸事件。
++- GPIO38 reset、GPIO39 IRQ、GPIO72 active pinctrl 都是 ACK 所需条件。
++- `qcom,gpi-ee-offset = <0x6000>` 是 lmi 上硬件 I2C 稳定的关键；后续上游化时再评估 per-node 属性或 SoC/instance match data。
++
++## Input / hardware keys
++
++当前状态：PM8150 PON pwrkey、PM8150 RESIN 和 PM8150 GPIO6 音量上键均能枚举。内核 DTS 只负责上报标准 key code；亮度/电源键策略由支持层处理。
++
++关键结论：
++
++- 电源键必须能唤醒背光，调试阶段短按只切换 backlight，不触发关机/挂起。
++- 音量键亮度策略属于 userspace daemon，不要把内核 key code 改成非标准值规避 shell 字符。
++- 如果 shell 收到音量键字符，先检查 daemon active、evdev grab 和日志。
++
++## Wireless / QCA6391 Wi‑Fi + Bluetooth
++
++当前状态：QCA6391 Wi-Fi 按 QCA6390 PCIe 设备建模，`ath11k_pci` 可枚举 `17cb:1101`，接口为 `wlp1s0`。Bluetooth 走 UART6 `qcom,qca6390-bt`，固件加载后可用。
++
++关键结论：
++
++- firmware import、wireless reprobe 和 Wi-Fi connect 不应阻塞 `multi-user.target`。
++- Wi-Fi 使用设备持久化 MAC 来源中的真实 WLAN MAC。
++- BT public address 当前由支持层从 WLAN MAC 派生并通过 mgmt 设置；若以后找到真实 BT address 来源再替换。
++- 若 Wi-Fi 因 Android/Google 连通性检测失败断开，先从网络策略排查，不要误判为内核驱动失败。
++
++## Audio / QDSP6 / TFA9874
++
++当前状态：TFA9874 主扬声器目标路由、WCD9380 听筒、3.5mm HPH 播放、MBHC 插入/阻抗读取、WCD9380 TX 两个机身麦克风首版支持已验证。SM8250 sound card 注册为 `Xiaomi lmi`。当前这台调试机的物理主扬声器已在 Android 下确认损坏，后续主扬声器声学验证需要换正常硬件。
++
++关键结论：
++
++- ADSP firmware 和 split 段必须位于 ignored/local firmware；没有 `qcom/sm8250/adsp.mbn` 时 audio APR 服务不会建立。
++- `CONFIG_QCOM_PD_MAPPER=y` 和 `CONFIG_QRTR_SMD=y` 必须保持 built-in，确保 PDR audio_pd 和 APR 子服务出现。
++- Q6ASM PCM 对 period/buffer 参数敏感；已验证 48 kHz S16_LE、period 480、buffer 960 的低音量测试可用。
++- 主扬声器路线是 `PRI_MI2S_RX -> TFA9874`；听筒/3.5mm 走 `RX_CODEC_DMA_RX_0 -> WCD9380 RX`。
++- TFA9874 需要 downstream 对照出的关键寄存器配置，尤其 TDM delay 位，避免 `SPK_AMP=1` 仍异常大声。
++- 麦克风当前定位：底部麦克风 `mic1 -> AMIC1`，顶部麦克风 `mic2 -> AMIC5`；第三个机身麦克风仍未定位。两路机身麦克风已用 48 kHz S16_LE 录音验证 `tail_after_1s` 持续非零。
++- WCD capture link 必须使用 TX SoundWire capture DAI：`<&swr2 1>`。`swr2` 有 1 个 `dout` 口，`SDW Pin0` 是 playback/output；若误写成 `<&swr2 0>`，DAPM/Q6AFE 可能看似启动，但 SoundWire master 不会为 TX capture 分配/enable port，录音只剩 startup transient 或全零 tail。
++- 听筒 `EAR_PA Volume` 控件方向与直觉相反：`0` 是最大 EAR PA 增益，`16` 是最小增益；当前听筒实测需要最大端才容易听见。
++- 实机音频测试必须低振幅、短时长，避免突然大声。
++
++## Camera / OV13B10 / CAMSS / Venus
++
++摄像头详细状态已拆到 [CAMERA_BRINGUP.md](CAMERA_BRINGUP.md)。当前全局摘要：
++
++- 后置超广角 OV13B10 已在 `&cci0_i2c1`、地址 `0x10` probe，工作路线是 `OV13B10 -> CSIPHY1 -> CSID1 -> VFE1 RDI0 -> /dev/video3`。
++- `/dev/video3` 是真实 RAW10 Bayer RDI，fourcc `pgAA`，不是 ISP/YUV/RGB；`vfe480_yc_pp_chain_configured()` 仍必须保持关闭。
++- OV13B10 subdev 暴露并验证 6 个原生模式：`4208x3120`、`4160x3120`、`4160x2340`、`2104x1560`、`2080x1170`、`1364x768`。默认 UVC/照片 profile 已收敛为 `native-modes`，只 advertised 这 6 个原生 MJPEG frame。
++- UVC `COMMIT` frame 会一对一切换到对应 `mode_index`，再以同尺寸重新配置 `/dev/video3 pgAA` 和用户态 `lmi-isp` 输出；不再把一个 RAW mode 缩放成多个看似原生的档位。
++- initramfs 只在 `/run` tmpfs 注入 transient UVC demand-start 支持层：host 可先枚举 `UVC Camera`，但 OV13B10/CAMSS/`lmi-isp` 只在 host `STREAMON` 后启动，`STREAMOFF`/`DISCONNECT` 后回到 idle 枚举状态；普通 rootfs 不落盘安装服务，可用 `lmi.uvc=0`/`lmi.no_uvc` 禁用。
++- Rust `lmi-camera` 运行时现在负责生产/default 相机控制面，配合 C `lmi-isp` 与 `lmi-uvc-gadget` 提供不改普通 rootfs 的 software-ISP/UVC 支持；H.264 实验路径另有 `lmi-venus-enc` 桥接 tight NV12 到 Venus `/dev/video15`，但默认/public 仍是 MJPEG native-six。这些都是支持层，不是 libcamera/PipeWire/browser 标准栈，也不把 RAW node 伪装成 processed node。
++- Venus codec 当前按 Image.gz+dtb/initramfs 内建路径准备，配置保持 `CONFIG_V4L2_MEM2MEM_DEV=y`、`CONFIG_VIDEO_QCOM_VENUS=y`、`CONFIG_VIDEOBUF2_DMA_CONTIG=y`；在提供本地 ignored Venus firmware 时，已验证 generated NV12 -> H.264 硬件编码。这证明 Venus encoder 可用于实验链路，但不等于相机已有真 YUV 输出，也不代表 firmware blob 可以提交。
++- H.264 UVC 低分辨率 frame 6 已在临时 `/run` 链路验证到 Windows DirectShow/ffmpeg 可解码动态画面：`/dev/video3 pgAA 1364x768` -> software NV12 -> Venus H.264 -> UVC。关键兼容性是 H.264 OUTPUT buffer 默认不打 `V4L2_BUF_FLAG_KEYFRAME/PFRAME`，避免 f_uvc 生成 `UVC_STREAM_STI`；34-byte/48-byte PROBE/COMMIT 不是决定因素。由于默认 no-keyframe-flags，ffmpeg 纯 stream copy 需 `-copyinkf -c:v copy`。
++- VFE480 `/dev/video6` 仍只是实验 `BA10` RAW_DUMP 诊断节点。Android HAL/CHI/tuning/CDM/DMI 运行时生成结构化 common-path 程序，但不是可复制进 mainline 的静态常量；不能用 fake NV12、rootfs workaround 或 Android tuning/DMI/CDM 值掩盖缺口。
++
++## Modem / SDX55M / X55 5G
++
++基带详细状态已拆到 [MODEM_BRINGUP.md](MODEM_BRINGUP.md)。当前全局摘要：
++
++- PCIe2 可枚举 SDX55M endpoint，signed SBL 可加载，设备可进入 `SECONDARY_BOOTLOADER` / M0。
++- `/dev/mhi_bl0` 可读 SBL boot log，`/dev/mhi_sahara0` 可读 Sahara HELLO 并完成 HELLO_RESP 诊断。
++- 还没有 Mission/AMSS、QMI、MBIM、SIM、蜂窝数据或语音支持。
++- 当前阻塞点在 ESOC/request-image/Sahara image-loader/MHI lifecycle 组合，而不是基础 PCIe 或 SBL firmware 加载。
++- 严禁 EDL/firehose/NV 写入；modem firmware 不提交。
++
++## PCIe / regulator warnings
++
++- `qcom-pcie 1c10000.pcie: supply vdda/vddpe-3v3 not found, using dummy regulator` 当前按非致命记录。PCIe2 能用于 SDX55M endpoint bring-up，QCA6391 PCIe 也能工作。
++- 不要为消日志添加假 regulator。只有后续发现 PCIe 稳定性、L1SS、功耗或 resume 问题，再对照 downstream/PMIC 真实供电关系补齐。
++
++## 文档维护规则
++
++- 本文件只保留跨子系统状态和短结论。
++- 摄像头新增测试结论优先写入 [docs/camera/](docs/camera/) 对应专题文档，并同步压缩到 [CAMERA_BRINGUP.md](CAMERA_BRINGUP.md) 主索引。
++- 基带新增测试结果写入 [MODEM_BRINGUP.md](MODEM_BRINGUP.md)，优先记录阶段结论，不再逐轮堆完整日志。
++- 用户可见支持状态同步到 [HARDWARE_SUPPORT.md](HARDWARE_SUPPORT.md)。
++- 若需要完整历史，优先查 git history 或构建/测试产物，不把所有原始日志重新粘回 Markdown。
+diff --git a/lmi/HARDWARE_SUPPORT.md b/lmi/HARDWARE_SUPPORT.md
+new file mode 100644
+index 000000000000..911ecace50e3
+--- /dev/null
++++ b/lmi/HARDWARE_SUPPORT.md
+@@ -0,0 +1,68 @@
++# lmi 硬件支持状态
++
++> 100% AI 编写：本文档由 AI 生成和整理。
++
++本表记录 Redmi K30 Pro / POCO F2 Pro（`lmi`）在当前主线 Linux 适配中的硬件状态。状态只按已经在本项目镜像或主线代码路径中实机验证过的结果标记；未验证或只存在 Android downstream 参考的项目不视为已支持。
++
++更长的 bring-up 记录和 warning 解释见 [`ADAPTATION_NOTES.md`](ADAPTATION_NOTES.md)。摄像头适配记录见 [`CAMERA_BRINGUP.md`](CAMERA_BRINGUP.md)。调制解调器诊断过程见 [`MODEM_BRINGUP.md`](MODEM_BRINGUP.md)。使用和编译流程见 [`docs/`](docs/)。
++
++## 状态标记
++
++- 已支持：当前主线镜像已验证基础功能可用。
++- 部分支持：核心链路可用，但功能不完整、依赖额外输入，或仍缺关键场景验证。
++- 待适配：硬件已知，但当前主线镜像尚未接入或尚未实机验证。
++- 暂不支持：当前阶段不计划支持，或主线路径缺失较多。
++
++## 快速矩阵
++
++| 组件 | 状态 | 当前结论 | 主要限制 / 注意 |
++| --- | --- | --- | --- |
++| UFS / rootfs | 已支持 | UFS 枚举、分区扫描和 UFS rootfs 启动已验证；当前推荐 Ubuntu 26.04 Server arm64 rootfs 放在 `/dev/sda34`，标签 `ubuntu-rootfs`。 | rootfs 必须有 `/etc/os-release` 和 `/sbin/init`；boot image 不内置完整发行版系统。 |
++| 屏幕 / DRM | 已支持 | Samsung AMS667UU01 面板已验证 fbcon、DRM/KMS、背光和横向控制台；当前暴露 60Hz 与 77Hz 两个 1080x2400 mode。 | HBM、FOD HBM、DC dimming、doze、完整 ESD 恢复等 Android 厂商扩展未作为主线基础功能接入。 |
++| GPU | 已支持 | Adreno A650 / GMU / freedreno 已验证 `/dev/dri/renderD128`、GBM/EGL/GLES 和 KMS 渲染。 | 需要设备可接受的 A650 firmware / zap 段；这些 blob 只能放本地 ignored firmware 路径，不提交到源码仓库。 |
++| 视频编解码 / Venus | 部分支持（bring-up） | 已按 upstream `qcom,sm8250-venus` 路径在 lmi DTS 接入 Venus codec；当前配置按 Image.gz+dtb/initramfs 路径内建 `CONFIG_V4L2_MEM2MEM_DEV=y`、`CONFIG_VIDEO_QCOM_VENUS=y`、`CONFIG_VIDEOBUF2_DMA_CONTIG=y`。实机 bring-up 曾在提供本地 firmware 的环境下验证 `/dev/video14` decoder、`/dev/video15` encoder 枚举；encoder 接受 NV12 输入并枚举 H.264/VP8/HEVC 输出；generated NV12 和 OV13B10 RAW 派生的软件 NV12 均已通过 `/dev/video15` 编码为真实 H.264 Annex-B 码流，输出含 SPS/PPS start code。 | Venus firmware 仍需来自本地 ignored stock firmware staging（当前 DTS 查找 `qcom/sm8250/xiaomi/lmi/venus.mbn`），firmware blob 不提交；没有 firmware 时内建驱动也不能完成可用编码。当前只验证 H.264 编码，H.265/VP8 和实际应用编码路径仍需继续测；RAW 派生 NV12 是 helper 软件转换结果，这不代表相机已有内核 ISP/YUV 输出或浏览器 `getUserMedia`。 |
++| 触摸屏 | 已支持 | FocalTech FT3518 已走硬件 `i2c13` / GENI I2C，基础多点触控事件可用。 | 高级手势、固件管理和专用参数未作为当前目标。 |
++| 实体按键 | 已支持 | 电源键、音量上、音量下均按标准 input key 上报；调试环境可用音量键调背光、电源键切背光。 | 背光/锁屏策略属于用户态策略，内核只提供标准 key code。 |
++| Wi-Fi | 已支持 | QCA6391 Wi-Fi 已验证 `ath11k_pci`、真实 WLAN MAC、自动连接和 SSH。 | 需要设备匹配 firmware；Android/发行版网络策略仍可能影响自动连接。 |
++| 蓝牙 | 已支持 | QCA6391 UART Bluetooth 已验证固件加载、public address 设置、BR/EDR 与 LE 基础能力。 | 若未来找到独立原厂 BT address 来源，可替换当前支持层设置策略。 |
++| USB / Type-C | 部分支持 | DWC3 gadget、USB ACM 串口、Type-C 基础枚举和标准 PD sink 已验证；标准 PD 曾验证到 9V/2A。 | USB host/OTG、完整角色切换和更多 PD 场景仍需继续验证。 |
++| 电池 / 充电 | 部分支持 | PM8150B Type-C/TCPM、SMB5 charger 和 gen4 fuel-gauge 已能暴露 USB 输入、电池容量、电压、电流、温度和状态；当前代码提供 `charge_behaviour`、`input_current_limit` 目标值、`current_max` 有效值和 `lmi-power` 保守限充服务，默认 70% 停充、65% 恢复，停充状态和策略输出已实机核对。 | 仍需更长时间观察容量/温度保持；Xiaomi 33W 私有快充、BQ2597x 充电泵、完整电池曲线和硬件旁路供电控制未接入。 |
++| 主扬声器 | 部分支持 | `nxp,tfa9874` 主扬声器目标路线是 `MultiMedia1 -> PRI_MI2S_RX -> TFA9874`；回退实验改动后 TFA 时钟/状态已恢复到正常形态，分发包按 mono 逻辑设备暴露。 | 当前这台调试机的物理主扬声器已在 Android 下确认损坏，不能再作为声学验证参考；其它机器仍需以实际听到声音或强声学相关性确认。NXP/Goodix 专用 DSP/profile/calibration 与安全音量策略仍待完善。 |
++| 听筒 | 已支持 | WCD9380 RX / EAR 路线已验证真实听筒播放；当前实测需要把 `EAR_PA Volume` 调到最大端才容易听见。 | 音量曲线和普通播放器默认参数仍需继续打磨。 |
++| 3.5mm HPH | 部分支持 | WCD9380 HPHL/HPHR 播放、耳机插入状态和阻抗读取已验证。 | 当前没有耳麦测试环境；3.5mm 耳麦麦克风未验证。 |
++| 机身麦克风 | 部分支持 | WCD9380 TX capture 已验证，底部麦克风 `AMIC1` 和顶部麦克风 `AMIC5` 可持续录音；6～8 秒 48 kHz S16_LE capture 丢弃首秒后仍持续非零，分发包暴露底麦、顶麦和双麦三个逻辑输入。 | 第三个机身麦克风尚未定位，常规录音栈和降噪策略未完成。 |
++| Docker / 容器内核能力 | 已支持 | release 配置已验证 overlayfs、cgroup v2、bridge/NAT、端口映射、nftables/iptables 和常见 Docker 运行路径。 | macvlan/ipvlan 可创建，但 Wi-Fi managed client 模式不等同于 Unraid 有线 `br0`，独立 LAN IP 需要单独验证。 |
++| 调制解调器 / 蜂窝 | 部分支持（诊断） | SDX55M PCIe/MHI/SBL/Sahara 诊断已推进到多阶段 image transfer 研究，但仍停在 SBL/Sahara/MHI 阶段，未进入 Mission/AMSS。 | SIM、蜂窝数据、语音、IMS/VoLTE、ModemManager 均不可用；当前 release 不把蜂窝作为可用功能宣传，详细历史见 [`MODEM_BRINGUP.md`](MODEM_BRINGUP.md)。 |
++| NFC | 待适配 | downstream 显示为 NQ NCI I2C 设备。 | 未接入 NCI/I2C 设备节点和用户态验证。 |
++| 传感器 | 待适配 | 需要 SDSP remoteproc、签名 SDSP firmware 和传感器用户态栈。 | 当前未启用，不作为 release 基础能力。 |
++| 触觉反馈 | 待适配 | 硬件为 AW8697 类 haptics。 | 未接入 haptics/input/ff 测试。 |
++| 闪光灯 LED | 待适配 | PM8150L SPMI flash LED 硬件已知。 | 未接入 LED class 测试。 |
++| 摄像头 | 部分支持（bring-up） | 第一阶段只接入后置超广角 OV13B10；CAMSS/CCI power-domain 问题已通过内置 SM8250 CAMCC 修复，OV13B10 已在 `&cci0_i2c1` 地址 `0x10` probe 成功，并通过标准 media/V4L2 ioctl 路线跑通 `/dev/video3` raw Bayer `pgAA` stream。驱动暴露的 6 个原生 4-lane 模式（`4208x3120`/`4160x3120`/`4160x2340`/`2104x1560`/`2080x1170`/`1364x768`）均已 raw capture 验证；frame interval、crop selection、orientation/rotation、media route、video querycap、控制项扩展元数据、video frame-size probing 和按 OV13B10 RAW10 media-bus code 收敛后的 format enumeration 等标准发现信息可查询。`lmi-camera` Rust runtime 是不改普通 rootfs 的生产/default 相机控制面，配合 C `lmi-isp` 与 `lmi-uvc-gadget`；默认 UVC/照片 profile 为 `native-modes`，只 advertised 这 6 个原生 MJPEG frame，host `COMMIT` frame 会一对一切换到对应 `mode_index`，再以同尺寸重新配置 `/dev/video3 pgAA` 和用户态 `lmi-isp` 输出。开机默认 UVC demand-start 已由 initramfs 在 `/run` tmpfs 生成 transient systemd unit 支持：host 可先枚举 `UVC Camera`，idle 时无独立 `lmi-isp`，打开相机触发 `STREAMON` 后才启动 RAW/CAMSS/`lmi-isp`，关闭后回到 idle 枚举状态。 | 当前**内核**边界仍是 raw RDI/Bayer，`/dev/video3` 输出 `pgAA`，SM8250 mainline CAMSS 仍无完整 ISP/YUV/RGB 输出；用户态 software-ISP/loopback/UVC 是独立标准节点，不把 raw node 伪装成 YUV/RGB。默认/public camera profile 不再提供 common/downscaled fallback；大尺寸原生 MJPEG 的帧率会受 host/USB/CPU 限制，但不能因此偷偷回退到非原生分辨率。v4l2loopback 默认节点为 `/dev/video20`，PipeWire/browser `getUserMedia` 仍待下一阶段验证；H.264 UVC 仍是 Venus-gated 实验路径，不作为默认/public 可用功能宣传，目前仅低分辨率 frame 6 临时链路验证过 Windows DirectShow/ffmpeg 可解码动态画面，且默认需 no-STI/no-keyframe-flags；前摄升降机构和其他后摄暂不启用。 |
++| SBA-MUX / 模拟附件 | 待适配 | FSA4480 可能用于 USB-C analog/audio accessory mux。 | 当前 USB gadget/Type-C 基础链路不依赖它。 |
++| 充电泵 / 私有快充 | 暂不支持 | BQ2597x 充电泵和 Xiaomi 私有快充不是当前阶段目标。 | 服务器使用目标优先稳定普通供电与可见电池状态。 |
++
++补充：默认 UVC/照片档位已改为 `native-modes` 原生六档。UVC descriptor、host `COMMIT`、OV13B10 `mode_index`、`/dev/video3 pgAA` RAW 尺寸和 `lmi-isp` 输出尺寸必须一一对应；Rust `lmi-camera` demand-start runtime 负责 UVC configfs descriptor、COMMIT 到 sensor mode 的映射和 C helper 生命周期，`lmi-uvc-gadget` 只负责 per-frame size/interval、UVC OUTPUT 队列和按最大 advertised native frame 分配缓存。
++
++补充：MJPEG 画质路径仍保留 `lmi-jpeg.h` FDCT/量化缩放修正，避免强 8x8 方格回归。画质/帧率调优只能在原生六档内部调整 quality、max-frame、线程和 CPU affinity，不能重新加入非原生 fallback 档位。
++
++## 已验证的基础组合
++
++- 启动链路：copydown bootshim、Linux Image.gz、runtime DTB、内嵌 initramfs 和 UFS rootfs 可组合启动。
++- 控制台链路：UFS rootfs、DSI fbcon、USB ACM、Wi-Fi SSH 可同时工作。
++- 输入显示：触摸、电源/音量键、DRM/KMS/backlight 可同时工作。
++- 图形链路：Adreno A650 / GMU / freedreno 可用于 GBM/EGL/GLES 渲染。
++- 电源链路：PM8150B Type-C/TCPM、charger 和 fuel-gauge 可同时暴露 USB 输入、电池状态与标准限充控制接口。
++- 音频链路：ADSP/PDR/QRTR/APR、SM8250 sound card、TFA9874 主扬声器目标路由、WCD9380 听筒、3.5mm HPH 播放、MBHC 插入/阻抗读取和两路机身麦克风持续录音已验证；当前 rootfs 分发包可暴露 3 个输出和 3 个输入逻辑设备。当前调试机物理主扬声器已损坏，后续主扬声器声学验证需换正常硬件。
++- 服务器链路：Ubuntu 26.04 Server rootfs、SSH、Docker bridge/NAT、端口映射、overlayfs、cgroup v2、nftables/iptables 已通过基础验证。
++
++## 电池 / 充电当前目标
++
++lmi 作为长期运行的小型服务器使用时，优先目标是稳定供电、电池状态可见、温度/安全信息可见和电池寿命。当前普通 Type-C/PD 路径能稳定供电即可作为基线；33W Xiaomi 私有快充、BQ2597x 充电泵和可能的硬件旁路供电控制需要更多私有策略或硬件验证，不作为当前 release 必备功能。
++
++当前代码提供标准 `charge_behaviour`、`input_current_limit` 目标值和 `current_max` 有效值；rootfs 支持层的 `lmi-power` 默认使用 65%～70% 容量窗口、低输入电流和温度保护来降低长期满电、高温和大电流压力。当前 70% 停充状态和策略输出已实机核对。Linux 没有通用“电源直供/绕过电池”开关；这类能力必须由 PMIC/charger 硬件和对应驱动暴露，因此当前策略不等同于硬件旁路供电，也不能完全消除电池老化。
++
++## 调制解调器当前结论
++
++SDX55M 已经证明 PCIe2、MHI、signed SBL、Sahara HELLO/HELLO_RESP 和部分 image transfer 诊断链路可运行，但它仍没有进入 Mission/AMSS，也没有可用 QRTR/QMI、SIM、蜂窝数据、语音或 IMS/VoLTE。当前发布说明中应把 modem 标记为不可用或仅诊断阶段，不应把它写成日常蜂窝功能。
++
++继续推进 modem 时，应从 [`MODEM_BRINGUP.md`](MODEM_BRINGUP.md) 恢复上下文，并继续遵守边界：不进入 EDL，不发送 firehose，不写 NV/modem/dtbo/recovery/vbmeta，不提交 firmware blob。
+diff --git a/lmi/MODEM_BRINGUP.md b/lmi/MODEM_BRINGUP.md
+new file mode 100644
+index 000000000000..1ec6898f7026
+--- /dev/null
++++ b/lmi/MODEM_BRINGUP.md
+@@ -0,0 +1,134 @@
++# lmi SDX55M / X55 基带适配记录
++
++## Scope
++
++本文件保存 Redmi K30 Pro / POCO F2 Pro (`lmi`) 上 SDX55M / X55 5G modem 的主线 Linux bring-up 摘要。它从 `ADAPTATION_NOTES.md` 抽离出来，避免主适配记录继续膨胀。
++
++当前边界：
++
++- 只做内核、DTS、initramfs/local firmware 与诊断节点验证。
++- 不进入 EDL，不发送 firehose，不写 NV，不刷写 modem/dtbo/recovery/vbmeta/boot 分区。
++- signed modem firmware 只允许放在 ignored/local firmware 路径，不提交到源码仓库。
++- 当前目标是把 SDX55M 从 PCIe/SBL/Sahara bring-up 推到 Mission/AMSS；蜂窝数据、SIM、语音、MBIM/QMI 还未支持。
++
++## Current status
++
++| Area | Status | Summary |
++| --- | --- | --- |
++| PCIe endpoint | Partially working | PCIe2 + modem PHY 可枚举 SDX55M endpoint `17cb:0306` / subsystem `17cb:010c`，链路可到 Gen3 x2。 |
++| MHI firmware boot | Partially working | `mhi-pci-generic` 改用 `qcom-sdx55m` profile 后能请求并加载 `qcom/sdx55m/sbl1.mbn`，modem 进入 SBL / `SECONDARY_BOOTLOADER` / M0。 |
++| BL diagnostic channel | Working as diagnostic | downstream SBL `BL` channel 25 可生成 `/dev/mhi_bl0`，能读到 SBL boot log。 |
++| SAHARA diagnostic channel | Working as diagnostic | `/dev/mhi_sahara0` 可读 Sahara HELLO，并能写 HELLO_RESP；后续 image transfer 仍未形成稳定 Mission boot。 |
++| Event handling | Diagnostic workaround only | 主线正常 event MSI 计数长期为 0；主动 drain 能处理 completion/RX event，但不能作为最终通用修复。 |
++| ESOC / sideband | Incomplete | AP2MDM/MDM2AP GPIO、PON warm reset、ESOC_REQ_IMG 等多轮诊断未让 modem 进入 AMSS/Mission。 |
++| Mission / QMI / MBIM | Not working | 还没有 AMSS/Mission、QMI、MBIM、SIM、蜂窝数据或语音能力。 |
++
++Firmware baseline:
++
++- SDX55M SBL path: `qcom/sdx55m/sbl1.mbn`.
++- Current local SBL evidence: size `548056`, SHA-256 `0fd2fdaf19831c8ff482ca77ca236ee282101c9bdf5ab7b46dc4e24a484e84dc`.
++- Firmware must remain in ignored/local paths such as `sm8250-xiaomi-lmi-initramfs/local/firmware/qcom/sdx55m/`.
++
++## Key conclusions
++
++- The blocker is no longer basic PCIe, PERST/CLKREQ/WAKE, signed SBL loading, MHI channel table size, BL/Sahara data path, HELLO_RESP response latency, or simple HELLO_RESP mode selection.
++- SDX55M reaches SBL/M0 and can expose BL/Sahara channels, but SBL does not reliably progress through the expected image transfer / Mission transition sequence.
++- Android downstream behavior depends on more than generic MHI: ESOC lifecycle, request-image state, modem PON reset timing, `ks`/Sahara image-loader semantics, and channel lifecycle all matter.
++- Many RX-ring/restart/doorbell experiments produced only negative or diagnostic results; do not keep adding random MHI quirks without new evidence from downstream or protocol traces.
++
++## Milestone summary
++
++### M16-M18 — PCIe endpoint and SBL load
++
++- Enabled SM8250 PCIe2 and modem PCIe PHY.
++- SDX55M endpoint enumerated as `17cb:0306` / subsystem `17cb:010c`.
++- Mainline initially matched `foxconn-sdx55`, which had no firmware path; lmi needs `qcom-sdx55m` so the driver requests `qcom/sdx55m/sbl1.mbn`.
++- Staging signed `sbl1.mbn` in ignored initramfs/local firmware allowed BHI firmware load and moved the device to `SECONDARY_BOOTLOADER` / M0.
++
++### M19-M24 — sideband GPIO and first Sahara visibility
++
++- Static AP/MDM sideband GPIO checks did not make modem enter Mission.
++- Adding SBL `SAHARA` channel 2/3 alone did not create `mhi0_SAHARA`; the host still lacked a natural SBL EE transition.
++- Temporary EE polling and forced M0 diagnostics proved hardware had reached SBL and could instantiate `mhi0_SAHARA`.
++- `/dev/mhi_sahara0` became usable only as a diagnostic endpoint, not as full modem support.
++
++### M27-M32 — event ring drain and HELLO
++
++- START completion and a 48-byte Sahara HELLO were present in the event ring.
++- Mainline IRQ/tasklet path did not process SDX55M SBL events promptly; forced shared MSI was not sufficient.
++- Active event drain proved event parsing, callbacks, and the read path work, but SDX55M event MSI counters stayed at 0.
++- This narrowed the issue to SBL-stage interrupt/lifecycle behavior, not basic event-ring memory layout.
++
++### M39-M47 — BL channel, warm reset, MSI mapping, HELLO_RESP
++
++- Added downstream-like SBL `BL` channel 25 and `/dev/mhi_bl0`; reading it produced SBL boot logs including secure boot and SBL version strings.
++- PON modem warm reset via PMIC USID8 did not disturb AP boot and preserved BL/Sahara baselines, but did not trigger Mission or MDM2AP sideband changes.
++- Event context/MSI mapping looked valid (`er1` mapped to a Linux IRQ), while SDX55M event MSI counters still did not increment.
++- Kernel-generated HELLO_RESP eliminated userspace response latency as the cause; UL completion was visible, but SBL still did not continue to stable image transfer.
++
++### M48-M58 — Sahara open timing and first READ_DATA
++
++- Probe-time early SAHARA auto-start caused SYS_ERROR and BL timeout, so it is not a valid fix.
++- Delayed SAHARA start after BL restored the baseline but still did not produce stable follow-up data.
++- Closer downstream UCI-like behavior, open-time SAHARA start, prequeued RX, and close-time unprepare narrowed the problem.
++- A later channel restart finally produced a real Sahara `READ_DATA` packet for image id 34 (`TRDATA` / `mdmddr` path), proving SBL can request image data under the right channel lifecycle.
++
++### M59-M67 — minimal image-loader and restart semantics
++
++- Added read-only minimal Sahara image response experiments for image 34 and related image ids.
++- Tested live `mdmddr` / `msadp` multi-image behavior, image40 handling, keep-prepared semantics, fallback polling, and restart/default policies.
++- These tests improved protocol visibility but did not reach Mission.
++- Important result: avoid firehose/EDL/NV-style payloads; this path is about signed AMSS image loading only.
++
++### M69-M78 — APDP, image40, ESOC and Android `ks` reverse-engineering
++
++- Multi-TRE receive and BL auto-start were consolidated.
++- APDP tail sideband and MHI state sampling did not explain the stall.
++- image40 end-of-image, close/reopen cadence, command-mode HELLO_RESP override, ESOC_REQ_IMG zero-wait, and Android `ks` pending/DONE_RESP semantics were checked.
++- Reverse-engineering Android `ks -a 9:mdmddr` and CMD_READY behavior suggested that request-image state and image-gated pending semantics are load-bearing.
++
++### M79-M121 — RX ring, BAD_TRE, async requeue and restart negative results
++
++- Tested skipped RX TRE handling, continuous reads on the same fd, active drain, ring/doorbell diagnostics, channel-lock doorbell behavior, restart-after-UL, delayed/cancellable restart, invalid zero RX drop, large READ_DATA handling, full READ_DATA tracking, grouped transfer, doorbell resync, HELLO_RESP restart suppression, UCI-style async requeue, event-ring DB re-ring, runtime PM hold, and ESOC state notifications.
++- Most changes were negative diagnostics: they did not move the modem to Mission and should not be treated as final fixes.
++- Final summarized state: BL and Sahara diagnostics are useful, but stable AMSS loading likely needs a cleaner model of downstream ESOC/request-image lifecycle plus correct Sahara image response sequencing, not more blind RX/restart heuristics.
++
++## Known pitfalls
++
++- Do not leave `17cb:0306` / `17cb:010c` matched to a firmware-less `foxconn-sdx55` profile on lmi.
++- Do not commit `sbl1.mbn`, `qdsp6sw.mbn`, AMSS images, or any extracted modem blobs.
++- Do not treat `/dev/mhi_sahara0` or `/dev/mhi_bl0` as user-facing modem support; they are bring-up diagnostics.
++- Do not make active event drain, forced M0, direct PON writes, or EE polling generic fixes without a narrow lmi-specific justification.
++- Do not enter EDL, send firehose, erase/write NV, or perform destructive modem flashing while debugging this path.
++- If a test reaches SYS_ERROR or invalid EE, preserve logs and revert the timing/lifecycle change instead of stacking more workarounds.
++
++## Next useful work
++
++1. Re-check downstream Android ESOC/request-engine state transitions around `ESOC_REQ_IMG`, `ESOC_IMG_XFER_DONE`, `ESOC_BOOT_DONE`, and MHI power-up timing.
++2. Keep `BL` and `SAHARA` diagnostic clients minimal and clearly marked as diagnostics.
++3. Build a bounded, read-only Sahara image-loader experiment that only serves the signed local images SBL asks for, with explicit image-id gating and no firehose/EDL/NV path.
++4. Verify whether Mission transition depends on sideband state changes that the current mainline path does not model.
++5. Only document modem as supported after AMSS/Mission, QMI/MBIM enumeration, SIM/network behavior, suspend/resume, and cleanup are verified.
++
++## Validation commands
++
++Representative checks after a modem test boot:
++
++```sh
++dmesg | grep -Ei 'mhi|sdx55|sahara|modem|esoc|bhi|pcie|mdm|ap2mdm|mhi_bl'
++lspci -nn
++ls -l /dev/mhi* /sys/bus/mhi/devices/ 2>/dev/null
++cat /proc/interrupts | grep -Ei 'mhi|sdx55|pcie'
++```
++
++Diagnostic reads, only when the matching test build intentionally exposes the nodes:
++
++```sh
++# SBL log diagnostic; read-only.
++dd if=/dev/mhi_bl0 bs=4096 count=1 of=/tmp/lmi-sdx55m-bl.bin
++
++# Sahara diagnostic; do not write firehose/EDL/NV payloads.
++dd if=/dev/mhi_sahara0 bs=48 count=1 of=/tmp/lmi-sdx55m-sahara-hello.bin
++```
++
++Cleanup after tests should remove temporary logs, firmware staging, scripts, and modules from the device if they were copied under `/tmp` or `/run/firmware`.
+diff --git a/lmi/docs/BUILD_AND_PACKAGING.md b/lmi/docs/BUILD_AND_PACKAGING.md
+new file mode 100644
+index 000000000000..7aa5a2c8abc1
+--- /dev/null
++++ b/lmi/docs/BUILD_AND_PACKAGING.md
+@@ -0,0 +1,155 @@
++# lmi 内核编译与 boot 打包教程
++
++> 100% AI 编写：本文档由 AI 生成和整理。
++
++本文说明如何在本地编译 `linux-sm8250-xiaomi-lmi` release 内核，并用相邻 boot 工具仓库打包 lmi 可刷入的 Android boot image。
++
++## 工作区约定
++
++本文使用以下本地路径作为示例：
++
++```text
++/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi
++/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-initramfs
++/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-boot
++/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-rootfs
++```
++
++其中：
++
++- `linux-sm8250-xiaomi-lmi`：内核源码、DTS、配置和主文档。
++- `sm8250-xiaomi-lmi-initramfs`：早期启动 initramfs 输出。
++- `sm8250-xiaomi-lmi-boot`：Android boot image 打包工具。
++- `sm8250-xiaomi-lmi-rootfs`：rootfs 构建和镜像辅助脚本。
++
++主教程集中放在内核仓库；相邻仓库只是构建输入和工具来源。
++
++## 构建 initramfs
++
++release 内核会嵌入当前 lmi initramfs。修改 initramfs 菜单、rootfs 发现逻辑、USB ACM 交接、早期 firmware staging 或开机 UVC 按需启动支持层后，需要先构建 initramfs。默认构建会在相邻 `linux-sm8250-xiaomi-lmi` 仓库存在时内嵌 camera helper/静态二进制；如需完全关闭开机 UVC 支持层，可设置 `LMI_CAMERA_UVC=0`。
++
++```sh
++/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-initramfs/scripts/build-initramfs.sh
++```
++
++主要输出：
++
++```text
++/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-initramfs/out/initramfs-sm8250-xiaomi-lmi.cpio.gz
++/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-initramfs/out/initramfs-sm8250-xiaomi-lmi.manifest
++```
++
++内核配置片段 `lmi/configs/m1.config` 通过 `CONFIG_INITRAMFS_SOURCE` 引用该 cpio.gz，因此 initramfs 改动不会在不重编内核的情况下自动进入 boot image。比如开机 UVC quality / max-frame / helper 二进制变更后，必须先构建 initramfs，再构建 release 内核并重新打包 boot image；只替换 `out/initramfs-sm8250-xiaomi-lmi.cpio.gz` 或 boot ramdisk 不会更新已嵌入 `Image.gz` 的运行时支持层。
++
++## 编译 release 内核
++
++内核构建入口：
++
++```sh
++KERNEL_PROFILE=release /home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/lmi/scripts/build-kernel.sh
++```
++
++`build-kernel.sh` 默认 profile 是 `debug`；日常发行版和服务器场景应显式使用 `KERNEL_PROFILE=release`。
++
++release 构建主要合并：
++
++```text
++/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/lmi/configs/m1.config
++/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/lmi/configs/m1-release.config
++```
++
++主要输出：
++
++```text
++/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/out/m1-release/arch/arm64/boot/Image.gz
++/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/out/m1-release/arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb
++```
++
++构建完成后至少确认这两个文件存在。
++
++## 打包 Android boot image
++
++当前 lmi 走 copydown bootshim：Android boot image 先进入 bootshim，bootshim 再把内嵌 Linux Image 复制到目标位置，并用运行时 DTB 跳入 Linux。
++
++打包命令：
++
++```sh
++OUT_DIR=/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-boot/builds/lmi-release \
++LINUX_GZIP=/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/out/m1-release/arch/arm64/boot/Image.gz \
++RUNTIME_DTB=/home/ccc007/Android/Kernel/lmi/linux-sm8250-xiaomi-lmi/out/m1-release/arch/arm64/boot/dts/qcom/sm8250-xiaomi-lmi.dtb \
++/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-boot/scripts/mkboot-linux-copydown-lmi.sh
++```
++
++生成目录中会出现：
++
++```text
++boot-linux-copydown-lmi.img
++boot-linux-copydown-lmi.manifest
++```
++
++## manifest 必查项
++
++打包后先读 manifest，不要只看是否生成了 `.img`。
++
++关键字段应满足：
++
++```text
++stage=M2j
++payload=linux-copydown-shim-embedded-runtime-dtb
++x0=embedded_runtime_dtb
++linux_source_alignment_ok=True
++copy_entry_outside_destination=True
++copy_overlap_safe=True
++boot_size_ok=True
++```
++
++还应核对：
++
++```text
++boot_img_sha256=...
++boot_img_size=...
++ramdisk_sha256=...
++runtime_dtb_sha256=...
++embedded_linux_image_sha256=...
++```
++
++`boot_size_ok=True` 只说明当前 image 没超过 boot 分区大小，不代表适用于其他机型。
++
++## 刷入 boot
++
++进入 fastboot 后刷入：
++
++```sh
++fastboot flash boot /home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-boot/builds/lmi-release/boot-linux-copydown-lmi.img
++fastboot reboot
++```
++
++## 生成物公开边界
++
++源码和教程可以公开，但生成的 boot image 不默认可以公开再分发。
++
++原因：当前 `mkboot-linux-copydown-lmi.sh` 打包流程会引用本地捕获的 stock DTB / stock kernel DTB，用于兼容 Android ABL/boot 链路。这些输入来自设备或原厂镜像，不应提交到公开源码仓库，也不应在未确认许可前随 release asset 上传。
++
++公开发布二进制前至少要确认：
++
++- boot image 是否包含 stock DTB、stock kernel DTB 或其他原厂 blob。
++- initramfs 是否包含不可再分发 firmware。
++- manifest 中的输入路径和 sha256 是否可追溯。
++- release note 是否明确适用设备、回滚方式和已知限制。
++
++如果无法确认许可边界，只发布源码、教程和本地构建方法，不发布 boot 二进制。
++
++## 推荐完整顺序
++
++```text
++1. 准备或更新 rootfs。
++2. 构建 initramfs。
++3. 构建 release 内核。
++4. 使用 boot 工具打包 copydown boot image。
++5. 检查 manifest。
++6. 在 fastboot 中刷 boot。
++7. 启动后通过菜单进入 rootfs。
++8. 用 SSH、USB ACM 串口或本机 console 验证系统。
++```
++
++使用教程见 [`USAGE.md`](USAGE.md)。硬件状态见 [`../HARDWARE_SUPPORT.md`](../HARDWARE_SUPPORT.md)。
+diff --git a/lmi/docs/README.md b/lmi/docs/README.md
+new file mode 100644
+index 000000000000..59f940926281
+--- /dev/null
++++ b/lmi/docs/README.md
+@@ -0,0 +1,32 @@
++# lmi 文档目录
++
++> 100% AI 编写：本文档由 AI 生成和整理。
++
++本目录集中保存 Redmi K30 Pro / POCO F2 Pro（`lmi`）主线 Linux 的使用和编译教程。所有面向用户的主流程说明都放在 `linux-sm8250-xiaomi-lmi` 仓库中；相邻 initramfs、boot、rootfs 仓库只作为构建工具和输入来源引用。
++
++## 阅读顺序
++
++1. [`USAGE.md`](USAGE.md)
++   - 适合想把 rootfs 放进手机并启动 Linux 的用户。
++   - 覆盖设备前提、rootfs 分区要求、刷 boot、启动菜单、电池保护和回滚。
++
++2. [`BUILD_AND_PACKAGING.md`](BUILD_AND_PACKAGING.md)
++   - 适合想自己编译内核和打包 boot image 的用户。
++   - 覆盖 release 内核构建、initramfs 顺序、copydown boot 打包、manifest 检查和 stock blob 边界。
++
++3. [`AUDIO_USAGE.md`](AUDIO_USAGE.md)
++   - 适合想手动验证或临时使用扬声器、听筒和两路机身麦克风的用户。
++   - 覆盖 ALSA mixer route、测试音、录音、录音回放和清理命令。
++   - 其它 rootfs 分发可直接使用 [`../rootfs/audio/`](../rootfs/audio/) 中的 PipeWire-Pulse 配置包。
++
++4. [`../HARDWARE_SUPPORT.md`](../HARDWARE_SUPPORT.md)
++   - 快速判断当前哪些硬件已支持、部分支持、待适配或暂不支持。
++
++5. [`../ADAPTATION_NOTES.md`](../ADAPTATION_NOTES.md)
++   - 保存更长的 bring-up 记录、非致命 warning 解释和历史诊断过程。
++
++## 不在本目录中的内容
++
++- 上游 Linux 通用说明：仓库根目录 `README`。
++- 上游 Linux 内核文档：仓库根目录 `Documentation/`。
++- 生成的 boot image、rootfs 镜像、stock DTB、firmware blob 和本地私有配置：不应提交到公开仓库。
+diff --git a/lmi/docs/USAGE.md b/lmi/docs/USAGE.md
+new file mode 100644
+index 000000000000..62935ba9646c
+--- /dev/null
++++ b/lmi/docs/USAGE.md
+@@ -0,0 +1,227 @@
++# lmi 主线 Linux 使用教程
++
++> 100% AI 编写：本文档由 AI 生成和整理。
++
++本文说明如何在 Redmi K30 Pro / POCO F2 Pro（`lmi`）上使用本项目的主线 Linux boot 启动手机 UFS 中的 Linux rootfs。
++
++## 适用设备
++
++- Redmi K30 Pro / POCO F2 Pro。
++- 设备代号：`lmi`。
++- SoC：Qualcomm SM8250 / Snapdragon 865。
++- bootloader：必须已解锁。
++
++不要把本文步骤用于其他 SM8250 设备，也不要用于未确认分区布局的设备。
++
++## 启动链路
++
++本项目的当前启动链路是：
++
++```text
++Android boot image
++  -> copydown bootshim
++  -> Linux Image.gz + sm8250-xiaomi-lmi.dtb
++  -> 内嵌 initramfs
++  -> 扫描 UFS 上的 Linux rootfs
++  -> switch_root 进入发行版系统
++```
++
++boot image 只提供内核、DTB、initramfs 和启动支持，不内置完整 Linux 发行版。手机 UFS 上必须提前准备 rootfs。
++
++## rootfs 基本要求
++
++initramfs 只会把满足以下条件的分区列为可启动系统：
++
++- 文件系统类型为 `ext2`、`ext3`、`ext4`、`btrfs` 或 `xfs`。
++- rootfs 根目录中存在 `/etc/os-release`。
++- rootfs 根目录中存在 `/sbin/init`。
++
++btrfs rootfs 可以直接位于文件系统根目录，也可以位于以下子卷/目录：
++
++```text
++root
++@root
++@
++```
++
++Ubuntu rootfs 中建议至少准备常规挂载点：
++
++```sh
++mkdir -p proc sys dev run tmp boot
++```
++
++## 推荐分区和标签
++
++当前主要验证目标是 Ubuntu 26.04 Server arm64 rootfs。推荐分区布局：
++
++```text
++/dev/sda34 或 /dev/block/sda34
++LABEL=ubuntu-rootfs
++```
++
++兼容路径：
++
++```text
++/dev/sda35 或 /dev/block/sda35
++PARTNAME=linuxroot
++```
++
++initramfs 的基础默认 rootfs label 是 `ubuntu-rootfs`。当前 release profile 逻辑会优先尝试 `fedora-rootfs`，但如果没有严格指定 rootfs，它仍会扫描并显示符合条件的 rootfs 候选；实际启动时可以在菜单中选择 Ubuntu 26.04 rootfs。
++
++如果需要显式指定 label，可在 kernel cmdline 使用：
++
++```text
++lmi.root_label=ubuntu-rootfs
++```
++
++或使用标准 root 参数：
++
++```text
++root=LABEL=ubuntu-rootfs
++```
++
++## 把 rootfs 放进手机
++
++以下命令会清空目标 rootfs 分区。执行前必须确认设备节点确实是为 Linux rootfs 预留的分区，不要对 Android 系统分区执行。
++
++### 方式一：在 recovery 或已有 Linux 环境中解包 tar
++
++如果环境中能访问 Android 风格 block device：
++
++```sh
++mkfs.ext4 -F -L ubuntu-rootfs /dev/block/sda34
++mkdir -p /mnt/linuxroot
++mount -t ext4 /dev/block/sda34 /mnt/linuxroot
++tar --numeric-owner -xpf ubuntu-arm64-rootfs.tar -C /mnt/linuxroot
++sync
++umount /mnt/linuxroot
++```
++
++如果已经在主线 Linux 中操作，设备节点通常是 `/dev/sda34`：
++
++```sh
++sudo mkfs.ext4 -F -L ubuntu-rootfs /dev/sda34
++sudo mkdir -p /mnt/linuxroot
++sudo mount -t ext4 /dev/sda34 /mnt/linuxroot
++sudo tar --numeric-owner -xpf ubuntu-arm64-rootfs.tar -C /mnt/linuxroot
++sync
++sudo umount /mnt/linuxroot
++```
++
++解包后建议检查：
++
++```sh
++ls /mnt/linuxroot/etc/os-release
++ls /mnt/linuxroot/sbin/init
++```
++
++### 方式二：使用 fastboot 写入 ext4 镜像
++
++只有在 fastboot 能看到 `linuxroot` 分区名，并且确认它对应预留的 Linux rootfs 分区时，才使用这种方式：
++
++```sh
++fastboot flash linuxroot ubuntu-rootfs.ext4.img
++```
++
++不同设备或不同分区表不一定存在 `linuxroot` 这个 fastboot 分区名；不确定时不要执行 `fastboot flash linuxroot`。
++
++## 刷入 boot image
++
++进入 fastboot 后刷入 boot：
++
++```sh
++fastboot flash boot boot-linux-copydown-lmi.img
++fastboot reboot
++```
++
++在 WSL 中操作时，建议调用 Windows platform-tools 中的 `fastboot.exe`。
++
++## 首次启动菜单
++
++启动后 initramfs 会显示 `LMI Boot Menu`：
++
++- 音量上 / 音量下：选择 rootfs 或维护入口。
++- 电源键：确认启动。
++- 没有按键操作时：短倒计时后启动默认候选。
++
++菜单中会显示检测到的发行版名称、分区标签和设备节点。即使只有一个 rootfs，也会显示菜单，方便选择系统或进入维护入口。
++
++## 进入系统后
++
++当前已验证 Ubuntu 26.04 Server 的基础能力包括：
++
++- UFS rootfs 启动。
++- fbcon/DRM 显示。
++- 触摸和实体按键输入。
++- Wi-Fi 和 SSH。
++- USB ACM 串口。
++- Docker bridge、端口映射、overlayfs、cgroup v2、nftables/iptables。
++
++具体硬件状态见 [`../HARDWARE_SUPPORT.md`](../HARDWARE_SUPPORT.md)。
++
++## 电池保护和限充
++
++长期插电作为小型服务器使用时，当前 rootfs 支持层默认启用 `lmi-powerd.service` 和 `lmi-power-keysd.service`。电池策略只使用内核暴露的标准接口：
++
++```text
++/sys/class/power_supply/pm8150b-charger/charge_behaviour
++/sys/class/power_supply/pm8150b-charger/input_current_limit
++/sys/class/power_supply/pm8150b-charger/current_max
++```
++
++默认策略：
++
++- 电量达到 75% 时写 `inhibit-charge` 停充。
++- 电量降到 70% 且温度安全时写 `auto` 恢复充电。
++- 恢复充电时把输入电流目标设为 700000 uA。
++- 停充保持时把输入电流目标设为 1000000 uA。
++- 电池温度达到 55°C 停充，降到 50°C 后才允许恢复。
++- 电池温度低于 10°C 停充，回到 15°C 后才允许恢复。
++- `input_current_limit` 表示目标值，`current_max` 表示 AICL 后的实际/有效值；两者不一致时 CLI 会显示 mismatch。
++
++查看服务状态：
++
++```sh
++systemctl status lmi-powerd lmi-power-keysd
++journalctl -u lmi-powerd -n 80 --no-pager
++journalctl -u lmi-power-keysd -n 80 --no-pager
++```
++
++查看当前电池、charger 和策略判断：
++
++```sh
++lmi-power status
++lmi-power policy
++lmi-power validate
++```
++
++手动调试入口：
++
++```sh
++lmi-power charge auto
++lmi-power charge inhibit
++lmi-power limit 700mA
++lmi-power backlight toggle
++```
++
++`lmi-power-keysd` 负责电源键切换背光、黑屏时唤醒背光，以及音量键调节亮度；它替代旧的 `lmi-debug-keys.service`。
++
++这只是保守限充和温度保护策略，不是硬件旁路供电；它能降低长期满电、高温和大电流压力，但不能承诺电池完全无老化或绝对不会鼓包。旧内核如果没有 `charge_behaviour` / `input_current_limit` / `current_max`，该服务会记录错误并退出，不会 fallback 到写 `status`。
++
++## 回滚
++
++发布版 boot 只刷写 `boot` 分区。回滚时刷回原厂或备份 boot image：
++
++```sh
++fastboot flash boot stock-boot.img
++fastboot reboot
++```
++
++首次刷入前建议备份当前 boot 分区，并确保自己仍能进入 fastboot。
++
++## 限制和公开发布边界
++
++- 本教程不提供 rootfs 镜像，只说明 rootfs 应该如何放进手机。
++- 本教程不提供 stock DTB、MIUI 镜像、firmware blob 或设备分区备份。
++- 当前 boot 打包流程可能引用本地捕获的 stock DTB / stock kernel DTB；包含这些内容的 boot image 不默认可公开再分发。
++- 当前适配不是完整稳定手机 ROM。调制解调器、摄像头、传感器、私有快充等仍未达到可宣传为日常可用的状态。
+diff --git a/lmi/locks/kernel.lock b/lmi/locks/kernel.lock
+new file mode 100644
+index 000000000000..654f07d106fb
+--- /dev/null
++++ b/lmi/locks/kernel.lock
+@@ -0,0 +1,12 @@
++status=locked
++source=https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
++tag=v6.18.30
++tag_object_sha=5427c43497a4528e2769c44262ed689722f4c761
++commit_sha=52dc660c85dbab60c07c8f1a716d68a4b7d4fc7e
++release=6.18.30
++release_moniker=longterm
++release_date=2026-05-14
++tarball=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.30.tar.xz
++tarball_sha256=a8b3886ec3af573f7420b23d27390d4f2b0aac62e8da041662523ce2e7dfb3d4
++pgp_signature=https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.30.tar.sign
++reason=Latest kernel.org longterm release observed for M1 locking on 2026-05-15.
+diff --git a/lmi/locks/toolchain.lock b/lmi/locks/toolchain.lock
+new file mode 100644
+index 000000000000..fd9b320f88d3
+--- /dev/null
++++ b/lmi/locks/toolchain.lock
+@@ -0,0 +1,19 @@
++status=locked
++clang_path=/home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/clang
++clang_version=Android (13691557, +pgo, +bolt, +lto, +mlgo, based on r522817d) clang version 18.0.4 (https://android.googlesource.com/toolchain/llvm-project d8003a456d14a3deb8054cdaa529ffbf02d9b262)
++ld_lld_path=/home/ccc007/Android/android-ndk-r27d/toolchains/llvm/prebuilt/linux-x86_64/bin/ld.lld
++ld_lld_version=LLD 18.0.4 (compatible with GNU linkers)
++dtc_path=/usr/bin/dtc
++dtc_version=Version: DTC 1.7.0
++python3_path=/home/ccc007/miniconda3/bin/python3
++python3_version=Python 3.13.5
++make_path=/usr/bin/make
++make_version=GNU Make 4.3
++gzip_path=/usr/bin/gzip
++gzip_version=gzip 1.12
++cpio_path=/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-initramfs/tools/host-cpio/cpio
++cpio_version=GNU cpio 2.15
++cpio_sha256=3b274b7880dcadf56b6e7d41baf92789906c4659d4e7478c828817bd58368797
++busybox_path=/home/ccc007/Android/Kernel/lmi/sm8250-xiaomi-lmi-initramfs/tools/arm64-busybox/busybox
++busybox_sha256=52151e7f322f926b64049cdaa1410dc3ea6485525e0624b05813791c219ae933
++reason=M1 kernel and initramfs build prerequisites are recorded; kernel source remains pinned separately in kernel.lock.

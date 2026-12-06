@@ -1,0 +1,110 @@
+diff --git a/Documentation/devicetree/bindings/dma/qcom,gpi.yaml b/Documentation/devicetree/bindings/dma/qcom,gpi.yaml
+index 54dca623223d..bbe56f8a617b 100644
+--- a/Documentation/devicetree/bindings/dma/qcom,gpi.yaml
++++ b/Documentation/devicetree/bindings/dma/qcom,gpi.yaml
+@@ -84,6 +84,10 @@ properties:
+   dma-channel-mask:
+     maxItems: 1
+ 
++  qcom,gpi-ee-offset:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Offset from controller base to execution environment registers.
++
+   dma-coherent: true
+ 
+ required:
+diff --git a/drivers/dma/qcom/gpi.c b/drivers/dma/qcom/gpi.c
+index a5055a6273af..d4bb47165738 100644
+--- a/drivers/dma/qcom/gpi.c
++++ b/drivers/dma/qcom/gpi.c
+@@ -2189,7 +2189,9 @@ static int gpi_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
++	if (of_property_read_u32(gpi_dev->dev->of_node, "qcom,gpi-ee-offset", &ee_offset))
++		ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
++
+ 	gpi_dev->ee_base = gpi_dev->ee_base - ee_offset;
+ 
+ 	gpi_dev->ev_factor = EV_FACTOR;
+diff --git a/drivers/pinctrl/qcom/pinctrl-msm.c b/drivers/pinctrl/qcom/pinctrl-msm.c
+index 27f06bbc113c..cdafe918dd77 100644
+--- a/drivers/pinctrl/qcom/pinctrl-msm.c
++++ b/drivers/pinctrl/qcom/pinctrl-msm.c
+@@ -1617,6 +1617,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
+ 			pctrl->regs[i] = devm_ioremap_resource(&pdev->dev, res);
+ 			if (IS_ERR(pctrl->regs[i]))
+ 				return PTR_ERR(pctrl->regs[i]);
++			pctrl->phys_base[i] = res->start;
+ 		}
+ 	} else {
+ 		pctrl->regs[0] = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+diff --git a/drivers/soundwire/qcom.c b/drivers/soundwire/qcom.c
+index 55678a30cd4a..f95dafb524d4 100644
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1784,11 +1784,26 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++static bool qcom_swrm_has_wake_capable_slave(struct qcom_swrm_ctrl *ctrl)
++{
++	struct sdw_slave *slave;
++
++	list_for_each_entry(slave, &ctrl->bus.slaves, node) {
++		if (slave->prop.wake_capable)
++			return true;
++	}
++
++	return false;
++}
++
+ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (ctrl->wake_irq <= 0 && qcom_swrm_has_wake_capable_slave(ctrl))
++		return -EBUSY;
++
+ 	swrm_wait_for_wr_fifo_done(ctrl);
+ 	if (!ctrl->clock_stop_not_supported) {
+ 		/* Mask bus clash interrupt */
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index 954be9343f42..fa1493c90dda 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -8,6 +8,7 @@
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
+ #include <linux/devfreq.h>
++#include <linux/dma-mapping.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/interconnect.h>
+ #include <linux/module.h>
+@@ -1304,6 +1305,16 @@ static u32 ufs_qcom_get_ufs_hci_version(struct ufs_hba *hba)
+ 	return ufshci_version(2, 0);
+ }
+ 
++static int ufs_qcom_set_dma_mask(struct ufs_hba *hba)
++{
++	if (hba->capabilities & MASK_64_ADDRESSING_SUPPORT) {
++		if (!dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(64)))
++			return 0;
++	}
++
++	return dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(32));
++}
++
+ /**
+  * ufs_qcom_advertise_quirks - advertise the known QCOM UFS controller quirks
+  * @hba: host controller instance
+@@ -2921,6 +2932,7 @@ static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {
+ 	.init                   = ufs_qcom_init,
+ 	.exit                   = ufs_qcom_exit,
+ 	.get_ufs_hci_version	= ufs_qcom_get_ufs_hci_version,
++	.set_dma_mask		= ufs_qcom_set_dma_mask,
+ 	.clk_scale_notify	= ufs_qcom_clk_scale_notify,
+ 	.setup_clocks           = ufs_qcom_setup_clocks,
+ 	.hce_enable_notify      = ufs_qcom_hce_enable_notify,

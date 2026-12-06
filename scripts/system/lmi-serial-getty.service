@@ -1,0 +1,12 @@
+[Unit]
+Description=LMI serial getty on USB ACM (debug)
+After=sys-kernel-config.mount
+# 脚本由 sm8250-extmodem 的 userspace/atd/install.sh 安装。没装时不要进入
+# Restart=always 的死循环（每 2 秒刷一次日志、永远起不来）。
+ConditionPathExists=/usr/local/sbin/lmi-console-getty.sh
+[Service]
+ExecStart=-/usr/local/sbin/lmi-console-getty.sh
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

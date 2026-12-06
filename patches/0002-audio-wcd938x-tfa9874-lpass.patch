@@ -1,0 +1,2113 @@
+diff --git a/lmi/docs/AUDIO_USAGE.md b/lmi/docs/AUDIO_USAGE.md
+new file mode 100644
+index 000000000000..6c3909209ea7
+--- /dev/null
++++ b/lmi/docs/AUDIO_USAGE.md
+@@ -0,0 +1,373 @@
++# lmi 音频使用方法
++
++> 100% AI 编写：本文档由 AI 生成和整理。
++
++本文记录 Redmi K30 Pro / POCO F2 Pro（`lmi`）当前主线 Linux 内核下的音频路径、已验证状态和调试方法。命令面向当前 Ubuntu/rootfs 调试环境的 ALSA mixer；Phosh/PipeWire 侧可安装 [`../rootfs/audio/`](../rootfs/audio/) 分发包来暴露可选择的逻辑播放/录音设备，ALSA UCM 还没有整理成完整发行版配置。
++
++## 当前状态
++
++- 主扬声器：目标路径是 `plughw:0,0` / `MultiMedia1 -> PRI_MI2S_RX -> TFA9874`，用户侧按 mono 暴露，helper 会把 mono 输入复制成 2ch 后送入 PCM；前期曾验证过路线，但当前这台调试机的物理主扬声器已在 Android 下确认损坏，不能再用它做声学成功判定。
++- 听筒：单独听筒走 `plughw:0,0` / `RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1`，RX3/AUX 路径，当前有声但音量小且有炸音；临时保留 `EAR_PA Volume=16` 的保守增益。
++- 虚拟扬声器：PipeWire 逻辑 stereo 设备，左声道经 `plughw:0,1` / `RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2` 送听筒，右声道经 `plughw:0,0` / `PRI_MI2S_RX Audio Mixer MultiMedia1` 送主扬声器；其主扬声器侧同样取决于 TFA9874 主扬声器修复。
++- 底部麦克风：`AMIC1`，可持续录制 48 kHz S16_LE mono。
++- 顶部麦克风：`AMIC5`，可持续录制 48 kHz S16_LE mono。
++- 双麦录音：`AMIC1 + AMIC5`，可持续录制 48 kHz S16_LE stereo。
++- 第三个机身麦克风尚未定位；3.5mm 耳麦麦克风也尚未验证。
++- Phosh/PipeWire 声音设置中已验证 3 个输出和 3 个输入：`LMI-Speaker`、`LMI-Earpiece`、`LMI-Virtual-Speaker`；`LMI-Bottom-Mic`、`LMI-Top-Mic`、`LMI-Stereo-Mic`。单独扬声器、听筒、底麦和顶麦均按 mono 暴露；只有虚拟扬声器和双麦按 stereo 暴露。
++
++内核前提：WCD capture DAI link 必须使用 TX SoundWire capture DAI `&swr2 1`。如果 DTS 误写成 `&swr2 0`，录音可能只有 startup transient，丢弃首秒后会静音。
++
++## 通用注意事项
++
++1. 测试声音前先从低振幅、短时长开始，避免主扬声器或听筒突然大声。
++2. 当前已验证的 PCM 参数是：
++   - `S16_LE`
++   - `48000 Hz`
++   - `period-size=480`
++   - `buffer-size=960`
++3. 下面命令默认 ALSA card 是 `0`。如果环境不同，先用 `aplay -l` / `arecord -l` 查看 card/device。
++4. `EAR_PA Volume` 的数值方向容易误解：
++   - `0` 是最大听筒 PA 增益（约 `+6 dB`）
++   - `16` 是最小听筒 PA 增益（约 `-18 dB`）
++5. 测试结束要关闭 mixer route，避免后续录音/播放互相串扰。
++
++## 分发用 rootfs 配置包
++
++仓库内提供可直接复制到其它 rootfs 的 PipeWire-Pulse 配置包：[`../rootfs/audio/`](../rootfs/audio/)。它安装 `/usr/local/bin/lmi-audio-pulse-setup` 和 XDG autostart 文件，负责创建 3 个输出、3 个输入，并在默认 sink/source 切换时切换 ALSA mixer route。
++
++```sh
++cd lmi/rootfs/audio
++sudo ./install.sh
++export XDG_RUNTIME_DIR=/run/user/0
++export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
++/usr/local/bin/lmi-audio-pulse-setup --setup
++/usr/local/bin/lmi-audio-pulse-setup --status
++```
++
++可先定义一个简写函数：
++
++```sh
++CARD=0
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++```
++
++## Phosh / PipeWire 逻辑设备
++
++Ubuntu debug rootfs 中的 `/usr/local/bin/lmi-audio-pulse-setup` 会在 Phosh session 启动后配置 PipeWire Pulse 兼容层，给声音设置暴露稳定的逻辑设备：
++
++- 输出：`LMI-Speaker`（`lmi_speaker`，mono）、`LMI-Earpiece`（`lmi_earpiece`，mono）、`LMI-Virtual-Speaker`（`lmi_virtual_speaker`，stereo，左听筒/右扬声器）
++- 输入：`LMI-Bottom-Mic`（`lmi_bottom_mic`，mono）、`LMI-Top-Mic`（`lmi_top_mic`，mono）、`LMI-Stereo-Mic`（`lmi_stereo_mic`，stereo，底麦+顶麦）
++
++主扬声器使用 `plughw:0,0` / `MultiMedia1`，PipeWire 中仍按 mono 暴露，helper 在 FIFO bridge 中复制成 2ch 后送硬件。单独听筒按用户可见 mono 暴露，底层使用 `plughw:0,0` / `RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1` 和 RX3/AUX route。注意：这里描述的是目标路由和用户可见模型，主扬声器侧还需要以实际听到声音为准。
++
++虚拟扬声器是唯一的 stereo 输出。它不能把扬声器和听筒都挂到 `MultiMedia1`：`PRI_MI2S_RX Audio Mixer MultiMedia1` 与 `RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1` 会互相顶掉。当前 helper 使用 split bridge：左声道抽出为 mono 后写入 `plughw:0,1` / `RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2` 听筒，右声道复制成 2ch 后写入 `plughw:0,0` / `PRI_MI2S_RX Audio Mixer MultiMedia1` 主扬声器。
++
++两路麦克风共享 `hw:0,2` / `MultiMedia3`。helper 只保留 3 个用户可见输出和 3 个用户可见输入：PipeWire-Pulse `module-pipe-sink/source` 端点通过 FIFO 与后台 `aplay` / `arecord` bridge 相连；watcher 轮询默认 sink/source，在切换时关闭旧桥、设置 ALSA mixer route、再打开对应桥。这样 GNOME/Phosh 只需要选择逻辑设备，同时避免 Qualcomm DPCM 后端在旧 route 下保持打开导致听筒或麦克风切换卡住。
++
++常用检查命令：
++
++```sh
++export XDG_RUNTIME_DIR=/run/user/0
++export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
++pactl get-default-sink
++pactl get-default-source
++pactl list short sinks
++pactl list short sources
++wpctl status
++```
++
++默认设备应为 `lmi_speaker` 和 `lmi_bottom_mic`。`pactl list short sinks` 应只看到 3 个用户输出：`lmi_speaker`、`lmi_earpiece`、`lmi_virtual_speaker`；`pactl list short sources` 除这 3 个 sink 的 monitor 外，应只看到 3 个用户输入：`lmi_bottom_mic`、`lmi_top_mic`、`lmi_stereo_mic`。不再暴露 `LMI-Hardware-*`、mic bus 或虚拟左右声道等内部节点。
++
++## 主扬声器播放
++
++主扬声器走 `MultiMedia1 -> PRI_MI2S_RX -> TFA9874`。底层 PCM 使用 `plughw:0,0`、2ch；helper 的 `lmi_speaker` 对用户暴露 mono，并在后台复制成 stereo 送入硬件。下面是直接 ALSA 参考命令，用于排除听筒/WCD/WSA 串扰并验证 TFA9874 路径；只有实际听到主扬声器才算成功。
++
++```sh
++CARD=0
++RATE=48000
++RAW=/tmp/lmi-speaker-440.raw
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++
++# 先关闭其它常用播放 route。
++ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2' 0 2>/dev/null || true
++ctl 'WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'WSA_CODEC_DMA_RX_1 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'AUX_RDAC Switch' 0 2>/dev/null || true
++ctl 'EAR_RDAC Switch' 0 2>/dev/null || true
++ctl 'RX_EAR Mode Switch' 0 2>/dev/null || true
++
++python3 - <<'PY'
++import math, struct
++rate = 48000
++dur = 1
++amp = 3000
++freq = 440
++with open('/tmp/lmi-speaker-440.raw', 'wb') as f:
++    for n in range(rate * dur):
++        fade = min(1.0, n / (rate * 0.03), (rate * dur - n) / (rate * 0.03))
++        v = int(amp * fade * math.sin(2 * math.pi * freq * n / rate))
++        # 参考路线要求 2ch；左右写同一采样值即可得到 mono 主扬声器效果。
++        f.write(struct.pack('<hh', v, v))
++PY
++
++ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 1
++aplay -q -D plughw:0,0 -f S16_LE -r "$RATE" -c 2 \
++  --period-size=480 --buffer-size=960 -t raw "$RAW"
++ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 0
++rm -f "$RAW"
++```
++
++如果需要更明显的测试音，可以把 `amp` 临时调到 `3000` 左右；不要一开始就使用很大的振幅。
++
++## 听筒播放
++
++听筒单独播放走 `MultiMedia1 -> RX_CODEC_DMA_RX_0 -> WCD9380 RX3/AUX -> EAR`。当前实测 `EAR_PA Volume=16` 有声且比最大增益更不容易炸音；如果还要比较音质，先保持短音频和较低振幅。
++
++```sh
++CARD=0
++RATE=48000
++RAW=/tmp/lmi-earpiece-1k.raw
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++
++# 先关闭其它常用播放 route。
++ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2' 0 2>/dev/null || true
++ctl 'WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'WSA_CODEC_DMA_RX_1 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'AUX_RDAC Switch' 0 2>/dev/null || true
++ctl 'EAR_RDAC Switch' 0 2>/dev/null || true
++ctl 'RX_EAR Mode Switch' 0 2>/dev/null || true
++
++# WCD9380 RX3/AUX EAR route；EAR_PA Volume=16 是当前较保守的实测值。
++ctl 'RX_RX0 Digital Volume' 124 2>/dev/null || true
++ctl 'RX_RX0 Mix Digital Volume' 124 2>/dev/null || true
++ctl 'RX_RX1 Digital Volume' 124 2>/dev/null || true
++ctl 'RX_RX1 Mix Digital Volume' 124 2>/dev/null || true
++ctl 'RX_RX2 Digital Volume' 124 2>/dev/null || true
++ctl 'RX_RX2 Mix Digital Volume' 124 2>/dev/null || true
++ctl 'EAR_PA Volume' 16 2>/dev/null || true
++ctl 'RX_MACRO RX0 MUX' AIF1_PB 2>/dev/null || true
++ctl 'RX_MACRO RX3 MUX' AIF1_PB 2>/dev/null || true
++ctl 'RX INT2_1 MIX1 INP0' RX0 2>/dev/null || true
++ctl 'RX INT2_1 MIX1 INP1' ZERO 2>/dev/null || true
++ctl 'RX INT2_1 MIX1 INP2' ZERO 2>/dev/null || true
++ctl 'RX INT2_1 INTERP' 'RX INT2_1 MIX1' 2>/dev/null || true
++ctl 'RDAC3_MUX' RX3 2>/dev/null || true
++ctl 'AUX_RDAC Switch' 1 2>/dev/null || true
++ctl 'EAR_RDAC Switch' 1 2>/dev/null || true
++ctl 'RX_EAR Mode Switch' 1 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 1
++
++python3 - <<'PY'
++import math, struct
++rate = 48000
++dur = 1
++amp = 1000
++freq = 1000
++with open('/tmp/lmi-earpiece-1k.raw', 'wb') as f:
++    for n in range(rate * dur):
++        fade = min(1.0, n / (rate * 0.05), (rate * dur - n) / (rate * 0.05))
++        v = int(amp * fade * math.sin(2 * math.pi * freq * n / rate))
++        f.write(struct.pack('<h', v))
++PY
++
++aplay -q -D plughw:0,0 -f S16_LE -r "$RATE" -c 1 \
++  --period-size=480 --buffer-size=960 -t raw "$RAW"
++
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'AUX_RDAC Switch' 0 2>/dev/null || true
++ctl 'EAR_RDAC Switch' 0 2>/dev/null || true
++ctl 'RX_EAR Mode Switch' 0 2>/dev/null || true
++rm -f "$RAW"
++```
++
++## 底部麦克风 AMIC1 录音
++
++底部麦克风当前定位为 `AMIC1`，录音路径是 `AMIC1 -> ADC1 -> TX DEC0 -> TX_CODEC_DMA_TX_3 -> MultiMedia3`。
++
++```sh
++CARD=0
++OUT=/tmp/lmi-bottom-amic1.raw
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++
++# 关闭常用旧 route，减少串扰。
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC1' 0 2>/dev/null || true
++ctl 'ADC1 Switch' 0 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 0 2>/dev/null || true
++ctl 'ADC4 Switch' 0 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 0 2>/dev/null || true
++
++ctl 'ADC1 Volume' 20 2>/dev/null || true
++ctl 'TX DEC0 MUX' SWR_MIC 2>/dev/null || true
++ctl 'TX SMIC MUX0' ADC0 2>/dev/null || true
++ctl 'ADC1 Switch' 1 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 1 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 1 2>/dev/null || true
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 1
++
++arecord -q -D hw:0,2 -f S16_LE -r 48000 -c 1 \
++  --period-size=480 --buffer-size=960 -d 5 -t raw "$OUT"
++
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 0 2>/dev/null || true
++ctl 'ADC1 Switch' 0 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 0 2>/dev/null || true
++```
++
++## 顶部麦克风 AMIC5 录音
++
++顶部麦克风当前定位为 `AMIC5`，录音路径是 `AMIC5 -> ADC4(INP5) -> TX DEC0 -> TX_CODEC_DMA_TX_3 -> MultiMedia3`。
++
++```sh
++CARD=0
++OUT=/tmp/lmi-top-amic5.raw
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++
++# 关闭常用旧 route，减少串扰。
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC1' 0 2>/dev/null || true
++ctl 'ADC1 Switch' 0 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 0 2>/dev/null || true
++ctl 'ADC4 Switch' 0 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 0 2>/dev/null || true
++
++ctl 'ADC4 Volume' 20 2>/dev/null || true
++ctl 'ADC4 MUX' INP5 2>/dev/null || true
++ctl 'TX DEC0 MUX' SWR_MIC 2>/dev/null || true
++ctl 'TX SMIC MUX0' ADC3 2>/dev/null || true
++ctl 'ADC4 Switch' 1 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 1 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 1 2>/dev/null || true
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 1
++
++arecord -q -D hw:0,2 -f S16_LE -r 48000 -c 1 \
++  --period-size=480 --buffer-size=960 -d 5 -t raw "$OUT"
++
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 0 2>/dev/null || true
++ctl 'ADC4 Switch' 0 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 0 2>/dev/null || true
++```
++
++## 双麦立体声录音
++
++双麦录音使用 `AMIC1` 作为左声道、`AMIC5` 作为右声道：`ADC1 -> TX DEC0`，`ADC4(INP5) -> TX DEC1`，最后从 `hw:0,2` 以 2ch 采集。
++
++```sh
++CARD=0
++OUT=/tmp/lmi-stereo-mic.raw
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++
++# 关闭常用旧 route，减少串扰。
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC1' 0 2>/dev/null || true
++ctl 'ADC1 Switch' 0 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 0 2>/dev/null || true
++ctl 'ADC4 Switch' 0 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 0 2>/dev/null || true
++
++ctl 'ADC1 Volume' 20 2>/dev/null || true
++ctl 'ADC4 Volume' 20 2>/dev/null || true
++ctl 'ADC4 MUX' INP5 2>/dev/null || true
++ctl 'TX DEC0 MUX' SWR_MIC 2>/dev/null || true
++ctl 'TX DEC1 MUX' SWR_MIC 2>/dev/null || true
++ctl 'TX SMIC MUX0' ADC0 2>/dev/null || true
++ctl 'TX SMIC MUX1' ADC3 2>/dev/null || true
++ctl 'ADC1 Switch' 1 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 1 2>/dev/null || true
++ctl 'ADC4 Switch' 1 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 1 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 1 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC1' 1 2>/dev/null || true
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 1
++
++arecord -q -D hw:0,2 -f S16_LE -r 48000 -c 2 \
++  --period-size=480 --buffer-size=960 -d 5 -t raw "$OUT"
++
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC1' 0 2>/dev/null || true
++ctl 'ADC1 Switch' 0 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 0 2>/dev/null || true
++ctl 'ADC4 Switch' 0 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 0 2>/dev/null || true
++```
++
++## 把麦克风录音经主扬声器回放
++
++录音验证不要只看完整文件 peak。启动瞬间可能产生 transient，必须丢弃首秒后检查后段是否持续非零，再回放确认。下面把 mono raw 丢弃首秒、适度缩放后经主扬声器播放。
++
++```sh
++export IN=/tmp/lmi-bottom-amic1.raw      # 或 /tmp/lmi-top-amic5.raw
++export PLAY=/tmp/lmi-mic-playback.raw
++
++python3 - <<'PY'
++import array, math, os, struct
++inp = os.environ.get('IN', '/tmp/lmi-bottom-amic1.raw')
++out = os.environ.get('PLAY', '/tmp/lmi-mic-playback.raw')
++rate = 48000
++with open(inp, 'rb') as f:
++    data = f.read()
++samples = array.array('h')
++samples.frombytes(data)
++# 丢弃首秒，只使用后续录音判断和回放。
++tail = samples[rate:]
++if not tail:
++    raise SystemExit('recording too short')
++peak = max(abs(x) for x in tail)
++nonzero = sum(1 for x in tail if x)
++rms = math.sqrt(sum(int(x) * int(x) for x in tail) / len(tail))
++print(f'tail_after_1s: samples={len(tail)} peak={peak} rms={rms:.1f} nonzero={nonzero}/{len(tail)}')
++if peak == 0 or nonzero == 0:
++    raise SystemExit('tail is silent')
++scale = min(1.0, 7000.0 / peak)
++with open(out, 'wb') as f:
++    for x in tail:
++        v = int(max(-32768, min(32767, x * scale)))
++        # 主扬声器参考路线使用 2ch PCM；mono 录音复制到左右声道。
++        f.write(struct.pack('<hh', v, v))
++print(f'wrote speaker playback raw: {out}, scale={scale:.2f}')
++PY
++
++CARD=0
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2' 0 2>/dev/null || true
++ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 1
++aplay -q -D plughw:0,0 -f S16_LE -r 48000 -c 2 \
++  --period-size=480 --buffer-size=960 -t raw "$PLAY"
++ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 0
++```
++
++## 快速清理
++
++```sh
++CARD=0
++ctl() { amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null; }
++
++ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2' 0 2>/dev/null || true
++ctl 'WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'WSA_CODEC_DMA_RX_1 Audio Mixer MultiMedia1' 0 2>/dev/null || true
++ctl 'AUX_RDAC Switch' 0 2>/dev/null || true
++ctl 'EAR_RDAC Switch' 0 2>/dev/null || true
++ctl 'RX_EAR Mode Switch' 0 2>/dev/null || true
++ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC0' 0 2>/dev/null || true
++ctl 'TX_AIF1_CAP Mixer DEC1' 0 2>/dev/null || true
++ctl 'ADC1 Switch' 0 2>/dev/null || true
++ctl 'ADC1_MIXER Switch' 0 2>/dev/null || true
++ctl 'ADC4 Switch' 0 2>/dev/null || true
++ctl 'ADC4_MIXER Switch' 0 2>/dev/null || true
++rm -f /tmp/lmi-speaker-440.raw /tmp/lmi-speaker-1k.raw /tmp/lmi-earpiece-1k.raw \
++  /tmp/lmi-bottom-amic1.raw /tmp/lmi-top-amic5.raw /tmp/lmi-stereo-mic.raw \
++  /tmp/lmi-mic-playback.raw
++```
+diff --git a/lmi/rootfs/audio/README.md b/lmi/rootfs/audio/README.md
+new file mode 100644
+index 000000000000..24ce5e55b822
+--- /dev/null
++++ b/lmi/rootfs/audio/README.md
+@@ -0,0 +1,90 @@
++# lmi rootfs 音频配置包
++
++这个目录是给 Redmi K30 Pro / POCO F2 Pro（`lmi`）其它 rootfs 分发用的音频支持层。它不依赖当前调试 rootfs 的私有状态，安装后通过 PipeWire-Pulse/PulseAudio 兼容接口暴露稳定的逻辑设备，让 Phosh/GNOME 声音设置能正常识别 lmi 的麦克风、主扬声器和听筒。
++
++## 暴露的逻辑设备
++
++输出：
++
++- `LMI-Speaker` / `lmi_speaker`：mono，后台复制为 2ch 后走 `MultiMedia1 -> PRI_MI2S_RX -> TFA9874`。
++- `LMI-Earpiece` / `lmi_earpiece`：mono，走 `MultiMedia1 -> RX_CODEC_DMA_RX_0 -> WCD9380 RX3/AUX -> EAR`。
++- `LMI-Virtual-Speaker` / `lmi_virtual_speaker`：stereo，左声道走听筒，右声道走主扬声器；用于临时把两个物理输出同时暴露给桌面环境。
++
++输入：
++
++- `LMI-Bottom-Mic` / `lmi_bottom_mic`：mono，`AMIC1 -> ADC1 -> TX DEC0 -> TX_CODEC_DMA_TX_3 -> MultiMedia3`。
++- `LMI-Top-Mic` / `lmi_top_mic`：mono，`AMIC5 -> ADC4(INP5) -> TX DEC0 -> TX_CODEC_DMA_TX_3 -> MultiMedia3`。
++- `LMI-Stereo-Mic` / `lmi_stereo_mic`：stereo，左 `AMIC1`，右 `AMIC5`。
++
++## 依赖
++
++rootfs 需要安装：
++
++- `pipewire-pulse` 或可用的 PulseAudio 服务；
++- `pulseaudio-utils`（提供 `pactl`）；
++- `alsa-utils`（提供 `amixer`、`aplay`、`arecord`）；
++- `python3`。
++
++内核侧前提：
++
++- sound card 名称为 `Xiaomi lmi`，通常是 ALSA card 0；如果发行版不是 card 0，可通过环境变量 `LMI_AUDIO_CARD=<card>` 覆盖。
++- WCD capture DAI link 必须使用 TX SoundWire capture DAI `&swr2 1`，否则录音可能只剩启动瞬态。
++- 主扬声器目标路径是 `PRI_MI2S_RX -> TFA9874`；听筒和麦克风走 WCD9380。
++
++## 安装到 rootfs
++
++在目标 rootfs 内以 root 执行：
++
++```sh
++cd /path/to/linux-sm8250-xiaomi-lmi/lmi/rootfs/audio
++./install.sh
++```
++
++安装内容：
++
++- `/usr/local/bin/lmi-audio-pulse-setup`
++- `/etc/xdg/autostart/lmi-audio-pulse-setup.desktop`
++
++桌面会话启动后，autostart 会运行 `lmi-audio-pulse-setup --setup`。也可以手动执行：
++
++```sh
++export XDG_RUNTIME_DIR=/run/user/0
++export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
++/usr/local/bin/lmi-audio-pulse-setup --setup
++/usr/local/bin/lmi-audio-pulse-setup --status
++```
++
++如果需要停止本包创建的 bridge/watch 进程和 Pulse 模块：
++
++```sh
++/usr/local/bin/lmi-audio-pulse-setup --stop
++```
++
++脚本只会按 pidfile 且校验 `/proc/$pid/cmdline` 后停止自己创建的进程，不会广泛 kill `aplay`/`arecord`/PipeWire；若进程在等待期间已退出并发生 PID 复用，二次校验失败时不会发送 `SIGKILL`。
++
++## 验证
++
++```sh
++export XDG_RUNTIME_DIR=/run/user/0
++export PULSE_SERVER=unix:$XDG_RUNTIME_DIR/pulse/native
++pactl get-default-sink
++pactl get-default-source
++pactl list short sinks | grep lmi_
++pactl list short sources | grep lmi_
++```
++
++期望默认输出/输入为：
++
++```text
++lmi_speaker
++lmi_bottom_mic
++```
++
++用户可见输出应包含 `lmi_speaker`、`lmi_earpiece`、`lmi_virtual_speaker`；用户可见输入应包含 `lmi_bottom_mic`、`lmi_top_mic`、`lmi_stereo_mic`。
++
++## 注意
++
++- 主扬声器必须用实际听感或强声学相关性验证；PCM、DAPM、TFA 寄存器活跃不能单独当作“听到声音”。
++- 当前这台调试机的物理主扬声器已确认损坏，因此它不能再作为主扬声器声学验证参考；配置包仍保留正确的 TFA9874 目标路由，供扬声器硬件正常的机器/rootfs 使用。
++- 听筒测试请先用低振幅、短时长，`EAR_PA Volume=16` 是当前保守增益。
++- 两路麦克风共享 `hw:0,2`，切换默认 source 时脚本会先关闭旧 capture bridge，再切换 mixer route。
+diff --git a/lmi/rootfs/audio/etc/xdg/autostart/lmi-audio-pulse-setup.desktop b/lmi/rootfs/audio/etc/xdg/autostart/lmi-audio-pulse-setup.desktop
+new file mode 100644
+index 000000000000..155759fd43be
+--- /dev/null
++++ b/lmi/rootfs/audio/etc/xdg/autostart/lmi-audio-pulse-setup.desktop
+@@ -0,0 +1,8 @@
++[Desktop Entry]
++Type=Application
++Name=LMI Audio Pulse Setup
++Comment=Expose lmi speaker, earpiece and microphone routes as stable Pulse/PipeWire devices
++Exec=/usr/local/bin/lmi-audio-pulse-setup --setup
++Terminal=false
++X-GNOME-Autostart-enabled=true
++OnlyShowIn=GNOME;Phosh;LXDE;XFCE;MATE;KDE;
+diff --git a/lmi/rootfs/audio/install.sh b/lmi/rootfs/audio/install.sh
+new file mode 100755
+index 000000000000..dbed19d15670
+--- /dev/null
++++ b/lmi/rootfs/audio/install.sh
+@@ -0,0 +1,32 @@
++#!/bin/sh
++# Install lmi PipeWire-Pulse audio helper into the current rootfs.
++
++set -eu
++
++PREFIX=${PREFIX:-/}
++SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
++BIN_SRC=$SRC_DIR/usr/local/bin/lmi-audio-pulse-setup
++AUTO_SRC=$SRC_DIR/etc/xdg/autostart/lmi-audio-pulse-setup.desktop
++BIN_DST=$PREFIX/usr/local/bin/lmi-audio-pulse-setup
++AUTO_DST=$PREFIX/etc/xdg/autostart/lmi-audio-pulse-setup.desktop
++
++if [ "$(id -u)" -ne 0 ] && [ "$PREFIX" = "/" ]; then
++	echo "please run as root, or set PREFIX to a writable staging root" >&2
++	exit 1
++fi
++
++install -d -m 0755 "$(dirname "$BIN_DST")" "$(dirname "$AUTO_DST")"
++install -m 0755 "$BIN_SRC" "$BIN_DST"
++install -m 0644 "$AUTO_SRC" "$AUTO_DST"
++
++cat <<EOF
++Installed lmi audio helper:
++  $BIN_DST
++  $AUTO_DST
++
++Start it in a running graphical/PipeWire-Pulse session with:
++  export XDG_RUNTIME_DIR=/run/user/0
++  export PULSE_SERVER=unix:\$XDG_RUNTIME_DIR/pulse/native
++  $BIN_DST --setup
++  $BIN_DST --status
++EOF
+diff --git a/lmi/rootfs/audio/usr/local/bin/lmi-audio-pulse-setup b/lmi/rootfs/audio/usr/local/bin/lmi-audio-pulse-setup
+new file mode 100755
+index 000000000000..6b73bda81db4
+--- /dev/null
++++ b/lmi/rootfs/audio/usr/local/bin/lmi-audio-pulse-setup
+@@ -0,0 +1,485 @@
++#!/bin/sh
++# lmi PipeWire-Pulse audio helper for Redmi K30 Pro / POCO F2 Pro.
++# Exposes stable logical Pulse/PipeWire devices and switches ALSA mixer routes.
++
++set -eu
++
++CARD=${LMI_AUDIO_CARD:-0}
++RATE=${LMI_AUDIO_RATE:-48000}
++PERIOD=${LMI_AUDIO_PERIOD:-480}
++BUFFER=${LMI_AUDIO_BUFFER:-960}
++RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
++PULSE_SERVER=${PULSE_SERVER:-unix:$RUNTIME_DIR/pulse/native}
++BASE=${LMI_AUDIO_RUNTIME_DIR:-$RUNTIME_DIR/lmi-audio}
++MODULE_DIR=$BASE/modules
++PLAYBACK_PID=$BASE/playback-bridge.pid
++CAPTURE_PID=$BASE/capture-bridge.pid
++WATCH_PID=$BASE/route-watch.pid
++STATE_PLAYBACK=$BASE/playback.mode
++STATE_CAPTURE=$BASE/capture.mode
++
++export PULSE_SERVER
++
++mkdir -p "$BASE" "$MODULE_DIR"
++
++log() {
++	printf '%s\n' "$*" >&2
++}
++
++ctl() {
++	amixer -q -c "$CARD" cset name="$1" "$2" >/dev/null 2>&1 || true
++}
++
++fifo_path() {
++	case "$1" in
++		speaker) printf '%s/speaker.fifo' "$BASE" ;;
++		earpiece) printf '%s/earpiece.fifo' "$BASE" ;;
++		virtual) printf '%s/virtual-speaker.fifo' "$BASE" ;;
++		bottom) printf '%s/bottom-mic.fifo' "$BASE" ;;
++		top) printf '%s/top-mic.fifo' "$BASE" ;;
++		stereo) printf '%s/stereo-mic.fifo' "$BASE" ;;
++		*) return 1 ;;
++	esac
++}
++
++ensure_fifo() {
++	path=$1
++	if [ -e "$path" ] && [ ! -p "$path" ]; then
++		log "refusing to replace non-fifo: $path"
++		return 1
++	fi
++	[ -p "$path" ] || mkfifo "$path"
++}
++
++playback_off() {
++	for mm in 1 2 3; do
++		ctl "PRI_MI2S_RX Audio Mixer MultiMedia$mm" 0
++		ctl "RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia$mm" 0
++	done
++	ctl 'WSA_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 0
++	ctl 'WSA_CODEC_DMA_RX_1 Audio Mixer MultiMedia1' 0
++	ctl 'AUX_RDAC Switch' 0
++	ctl 'EAR_RDAC Switch' 0
++	ctl 'RX_EAR Mode Switch' 0
++}
++
++playback_earpiece_controls() {
++	ctl 'RX_RX0 Digital Volume' 124
++	ctl 'RX_RX0 Mix Digital Volume' 124
++	ctl 'RX_RX1 Digital Volume' 124
++	ctl 'RX_RX1 Mix Digital Volume' 124
++	ctl 'RX_RX2 Digital Volume' 124
++	ctl 'RX_RX2 Mix Digital Volume' 124
++	ctl 'EAR_PA Volume' 16
++	ctl 'RX_MACRO RX0 MUX' AIF1_PB
++	ctl 'RX_MACRO RX3 MUX' AIF1_PB
++	ctl 'RX INT2_1 MIX1 INP0' RX0
++	ctl 'RX INT2_1 MIX1 INP1' ZERO
++	ctl 'RX INT2_1 MIX1 INP2' ZERO
++	ctl 'RX INT2_1 INTERP' 'RX INT2_1 MIX1'
++	ctl 'RDAC3_MUX' RX3
++	ctl 'AUX_RDAC Switch' 1
++	ctl 'EAR_RDAC Switch' 1
++	ctl 'RX_EAR Mode Switch' 1
++}
++
++playback_speaker() {
++	playback_off
++	ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 1
++}
++
++playback_earpiece() {
++	playback_off
++	playback_earpiece_controls
++	ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia1' 1
++}
++
++playback_virtual() {
++	playback_off
++	playback_earpiece_controls
++	ctl 'PRI_MI2S_RX Audio Mixer MultiMedia1' 1
++	ctl 'RX_CODEC_DMA_RX_0 Audio Mixer MultiMedia2' 1
++}
++
++capture_off() {
++	ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 0
++	ctl 'TX_AIF1_CAP Mixer DEC0' 0
++	ctl 'TX_AIF1_CAP Mixer DEC1' 0
++	ctl 'ADC1 Switch' 0
++	ctl 'ADC1_MIXER Switch' 0
++	ctl 'ADC4 Switch' 0
++	ctl 'ADC4_MIXER Switch' 0
++}
++
++capture_bottom() {
++	capture_off
++	ctl 'ADC1 Volume' 20
++	ctl 'TX DEC0 MUX' SWR_MIC
++	ctl 'TX SMIC MUX0' ADC0
++	ctl 'ADC1 Switch' 1
++	ctl 'ADC1_MIXER Switch' 1
++	ctl 'TX_AIF1_CAP Mixer DEC0' 1
++	ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 1
++}
++
++capture_top() {
++	capture_off
++	ctl 'ADC4 Volume' 20
++	ctl 'ADC4 MUX' INP5
++	ctl 'TX DEC0 MUX' SWR_MIC
++	ctl 'TX SMIC MUX0' ADC3
++	ctl 'ADC4 Switch' 1
++	ctl 'ADC4_MIXER Switch' 1
++	ctl 'TX_AIF1_CAP Mixer DEC0' 1
++	ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 1
++}
++
++capture_stereo() {
++	capture_off
++	ctl 'ADC1 Volume' 20
++	ctl 'ADC4 Volume' 20
++	ctl 'ADC4 MUX' INP5
++	ctl 'TX DEC0 MUX' SWR_MIC
++	ctl 'TX DEC1 MUX' SWR_MIC
++	ctl 'TX SMIC MUX0' ADC0
++	ctl 'TX SMIC MUX1' ADC3
++	ctl 'ADC1 Switch' 1
++	ctl 'ADC1_MIXER Switch' 1
++	ctl 'ADC4 Switch' 1
++	ctl 'ADC4_MIXER Switch' 1
++	ctl 'TX_AIF1_CAP Mixer DEC0' 1
++	ctl 'TX_AIF1_CAP Mixer DEC1' 1
++	ctl 'MultiMedia3 Mixer TX_CODEC_DMA_TX_3' 1
++}
++
++cmdline_contains() {
++	pid=$1
++	needle=$2
++	[ -r "/proc/$pid/cmdline" ] || return 1
++	tr '\0' ' ' < "/proc/$pid/cmdline" | grep -F -- "$needle" >/dev/null 2>&1
++}
++
++stop_pidfile() {
++	pidfile=$1
++	needle=$2
++	[ -s "$pidfile" ] || return 0
++	pid=$(cat "$pidfile" 2>/dev/null || true)
++	case "$pid" in
++		''|*[!0-9]*) rm -f "$pidfile"; return 0 ;;
++	esac
++	if kill -0 "$pid" 2>/dev/null; then
++		if cmdline_contains "$pid" "$needle"; then
++			kill "$pid" 2>/dev/null || true
++			for _ in 1 2 3 4 5; do
++				kill -0 "$pid" 2>/dev/null || break
++				sleep 0.2
++			done
++			if kill -0 "$pid" 2>/dev/null && cmdline_contains "$pid" "$needle"; then
++				kill -KILL "$pid" 2>/dev/null || true
++			fi
++		else
++			log "refusing to stop pid $pid from $pidfile: cmdline mismatch"
++		fi
++	fi
++	rm -f "$pidfile"
++}
++
++stop_playback_bridge() {
++	stop_pidfile "$PLAYBACK_PID" 'lmi-audio-pulse-setup --playback-bridge'
++	playback_off
++	rm -f "$STATE_PLAYBACK"
++}
++
++stop_capture_bridge() {
++	stop_pidfile "$CAPTURE_PID" 'lmi-audio-pulse-setup --capture-bridge'
++	capture_off
++	rm -f "$STATE_CAPTURE"
++}
++
++write_pid() {
++	pidfile=$1
++	needle=$2
++	if [ -s "$pidfile" ]; then
++		old=$(cat "$pidfile" 2>/dev/null || true)
++		case "$old" in
++			''|*[!0-9]*) ;;
++			*)
++				if kill -0 "$old" 2>/dev/null && cmdline_contains "$old" "$needle"; then
++					log "already running: $pidfile pid $old"
++					exit 0
++				fi
++				;;
++		esac
++	fi
++	printf '%s\n' "$$" > "$pidfile"
++}
++
++playback_bridge() {
++	mode=$1
++	write_pid "$PLAYBACK_PID" "lmi-audio-pulse-setup --playback-bridge $mode"
++	fifo=$(fifo_path "$mode")
++	ensure_fifo "$fifo"
++	case "$mode" in
++		speaker) playback_speaker ;;
++		earpiece) playback_earpiece ;;
++		virtual) playback_virtual ;;
++		*) log "unknown playback bridge: $mode"; exit 2 ;;
++	esac
++	printf '%s\n' "$mode" > "$STATE_PLAYBACK"
++	trap 'rm -f "$PLAYBACK_PID" "$STATE_PLAYBACK"; playback_off; [ -n "${child:-}" ] && kill "$child" 2>/dev/null || true; exit 0' INT TERM EXIT
++	python3 - "$fifo" "$mode" "$RATE" "$PERIOD" "$BUFFER" <<'PY' &
++import os, signal, subprocess, sys
++fifo, mode, rate, period, buffer = sys.argv[1:6]
++
++def run_aplay(device, channels):
++    return subprocess.Popen([
++        'aplay', '-q', '-D', device, '-f', 'S16_LE', '-r', rate, '-c', str(channels),
++        '--period-size=' + period, '--buffer-size=' + buffer, '-t', 'raw', '-'
++    ], stdin=subprocess.PIPE)
++
++children = []
++try:
++    if mode == 'speaker':
++        p = run_aplay('plughw:0,0', 2)
++        children.append(p)
++        with open(fifo, 'rb', buffering=0) as f:
++            while True:
++                data = f.read(4096)
++                if not data:
++                    break
++                if len(data) & 1:
++                    data = data[:-1]
++                out = bytearray(len(data) * 2)
++                out[0::4] = data[0::2]
++                out[1::4] = data[1::2]
++                out[2::4] = data[0::2]
++                out[3::4] = data[1::2]
++                p.stdin.write(out)
++                p.stdin.flush()
++    elif mode == 'earpiece':
++        p = run_aplay('plughw:0,0', 1)
++        children.append(p)
++        with open(fifo, 'rb', buffering=0) as f:
++            while True:
++                data = f.read(4096)
++                if not data:
++                    break
++                p.stdin.write(data)
++                p.stdin.flush()
++    elif mode == 'virtual':
++        left = run_aplay('plughw:0,1', 1)
++        right = run_aplay('plughw:0,0', 2)
++        children.extend([left, right])
++        with open(fifo, 'rb', buffering=0) as f:
++            while True:
++                data = f.read(4096)
++                if not data:
++                    break
++                if len(data) < 4:
++                    continue
++                data = data[:len(data) - (len(data) % 4)]
++                l = bytearray(len(data) // 2)
++                rmono = bytearray(len(data) // 2)
++                l[0::2] = data[0::4]
++                l[1::2] = data[1::4]
++                rmono[0::2] = data[2::4]
++                rmono[1::2] = data[3::4]
++                rstereo = bytearray(len(rmono) * 2)
++                rstereo[0::4] = rmono[0::2]
++                rstereo[1::4] = rmono[1::2]
++                rstereo[2::4] = rmono[0::2]
++                rstereo[3::4] = rmono[1::2]
++                left.stdin.write(l); left.stdin.flush()
++                right.stdin.write(rstereo); right.stdin.flush()
++finally:
++    for p in children:
++        try:
++            if p.stdin:
++                p.stdin.close()
++        except Exception:
++            pass
++    for p in children:
++        try:
++            p.terminate()
++        except Exception:
++            pass
++    for p in children:
++        try:
++            p.wait(timeout=1)
++        except Exception:
++            try:
++                p.kill()
++            except Exception:
++                pass
++PY
++	child=$!
++	wait "$child"
++}
++
++capture_bridge() {
++	mode=$1
++	write_pid "$CAPTURE_PID" "lmi-audio-pulse-setup --capture-bridge $mode"
++	fifo=$(fifo_path "$mode")
++	ensure_fifo "$fifo"
++	case "$mode" in
++		bottom) capture_bottom; channels=1 ;;
++		top) capture_top; channels=1 ;;
++		stereo) capture_stereo; channels=2 ;;
++		*) log "unknown capture bridge: $mode"; exit 2 ;;
++	esac
++	printf '%s\n' "$mode" > "$STATE_CAPTURE"
++	trap 'rm -f "$CAPTURE_PID" "$STATE_CAPTURE"; capture_off; [ -n "${child:-}" ] && kill "$child" 2>/dev/null || true; exit 0' INT TERM EXIT
++	arecord -q -D hw:0,2 -f S16_LE -r "$RATE" -c "$channels" \
++		--period-size="$PERIOD" --buffer-size="$BUFFER" -t raw "$fifo" &
++	child=$!
++	wait "$child"
++}
++
++load_module_once() {
++	name=$1
++	kind=$2
++	channels=$3
++	desc=$4
++	fifo=$5
++	module_file=$MODULE_DIR/$name.module
++	if pactl list short "$kind" 2>/dev/null | awk '{print $2}' | grep -Fx "$name" >/dev/null 2>&1; then
++		return 0
++	fi
++	if [ "$kind" = sinks ]; then
++		id=$(pactl load-module module-pipe-sink "sink_name=$name" "file=$fifo" "format=s16le" "rate=$RATE" "channels=$channels" "sink_properties=device.description=$desc,device.class=sound" )
++	else
++		id=$(pactl load-module module-pipe-source "source_name=$name" "file=$fifo" "format=s16le" "rate=$RATE" "channels=$channels" "source_properties=device.description=$desc,device.class=sound" )
++	fi
++	printf '%s\n' "$id" > "$module_file"
++}
++
++setup_pulse() {
++	command -v pactl >/dev/null 2>&1 || { log 'pactl not found; install pipewire-pulse or pulseaudio-utils'; exit 1; }
++	command -v amixer >/dev/null 2>&1 || { log 'amixer not found; install alsa-utils'; exit 1; }
++	command -v aplay >/dev/null 2>&1 || { log 'aplay not found; install alsa-utils'; exit 1; }
++	command -v arecord >/dev/null 2>&1 || { log 'arecord not found; install alsa-utils'; exit 1; }
++	command -v python3 >/dev/null 2>&1 || { log 'python3 not found'; exit 1; }
++
++	for f in speaker earpiece virtual bottom top stereo; do
++		ensure_fifo "$(fifo_path "$f")"
++	done
++
++	load_module_once lmi_speaker sinks 1 LMI-Speaker "$(fifo_path speaker)"
++	load_module_once lmi_earpiece sinks 1 LMI-Earpiece "$(fifo_path earpiece)"
++	load_module_once lmi_virtual_speaker sinks 2 LMI-Virtual-Speaker "$(fifo_path virtual)"
++	load_module_once lmi_bottom_mic sources 1 LMI-Bottom-Mic "$(fifo_path bottom)"
++	load_module_once lmi_top_mic sources 1 LMI-Top-Mic "$(fifo_path top)"
++	load_module_once lmi_stereo_mic sources 2 LMI-Stereo-Mic "$(fifo_path stereo)"
++
++	pactl set-default-sink lmi_speaker >/dev/null 2>&1 || true
++	pactl set-default-source lmi_bottom_mic >/dev/null 2>&1 || true
++
++	if ! [ -s "$WATCH_PID" ] || ! kill -0 "$(cat "$WATCH_PID" 2>/dev/null || printf 0)" 2>/dev/null; then
++		"$0" --watch-routes >/dev/null 2>&1 &
++	fi
++}
++
++sink_to_mode() {
++	case "$1" in
++		lmi_speaker) printf speaker ;;
++		lmi_earpiece) printf earpiece ;;
++		lmi_virtual_speaker) printf virtual ;;
++		*) printf '' ;;
++	esac
++}
++
++source_to_mode() {
++	case "$1" in
++		lmi_bottom_mic) printf bottom ;;
++		lmi_top_mic) printf top ;;
++		lmi_stereo_mic) printf stereo ;;
++		*) printf '' ;;
++	esac
++}
++
++ensure_playback_mode() {
++	mode=$1
++	[ -n "$mode" ] || return 0
++	current=$(cat "$STATE_PLAYBACK" 2>/dev/null || true)
++	if [ "$current" = "$mode" ] && [ -s "$PLAYBACK_PID" ] && kill -0 "$(cat "$PLAYBACK_PID")" 2>/dev/null; then
++		return 0
++	fi
++	stop_playback_bridge
++	"$0" --playback-bridge "$mode" >/dev/null 2>&1 &
++}
++
++ensure_capture_mode() {
++	mode=$1
++	[ -n "$mode" ] || return 0
++	current=$(cat "$STATE_CAPTURE" 2>/dev/null || true)
++	if [ "$current" = "$mode" ] && [ -s "$CAPTURE_PID" ] && kill -0 "$(cat "$CAPTURE_PID")" 2>/dev/null; then
++		return 0
++	fi
++	stop_capture_bridge
++	"$0" --capture-bridge "$mode" >/dev/null 2>&1 &
++}
++
++watch_routes() {
++	write_pid "$WATCH_PID" 'lmi-audio-pulse-setup --watch-routes'
++	trap 'rm -f "$WATCH_PID"; stop_playback_bridge; stop_capture_bridge; exit 0' INT TERM EXIT
++	last_sink=
++	last_source=
++	while :; do
++		sink=$(pactl get-default-sink 2>/dev/null || true)
++		source=$(pactl get-default-source 2>/dev/null || true)
++		if [ "$sink" != "$last_sink" ]; then
++			ensure_playback_mode "$(sink_to_mode "$sink")"
++			last_sink=$sink
++		fi
++		if [ "$source" != "$last_source" ]; then
++			ensure_capture_mode "$(source_to_mode "$source")"
++			last_source=$source
++		fi
++		sleep 1
++	done
++}
++
++unload_modules() {
++	for name in lmi_speaker lmi_earpiece lmi_virtual_speaker lmi_bottom_mic lmi_top_mic lmi_stereo_mic; do
++		file=$MODULE_DIR/$name.module
++		if [ -s "$file" ]; then
++			pactl unload-module "$(cat "$file")" >/dev/null 2>&1 || true
++			rm -f "$file"
++		fi
++	done
++}
++
++stop_all() {
++	stop_pidfile "$WATCH_PID" 'lmi-audio-pulse-setup --watch-routes'
++	stop_playback_bridge
++	stop_capture_bridge
++	unload_modules
++	playback_off
++	capture_off
++}
++
++status() {
++	printf 'runtime=%s\n' "$BASE"
++	printf 'default_sink=%s\n' "$(pactl get-default-sink 2>/dev/null || true)"
++	printf 'default_source=%s\n' "$(pactl get-default-source 2>/dev/null || true)"
++	printf 'playback=%s\n' "$(cat "$STATE_PLAYBACK" 2>/dev/null || true)"
++	printf 'capture=%s\n' "$(cat "$STATE_CAPTURE" 2>/dev/null || true)"
++	pactl list short sinks 2>/dev/null | grep -E 'lmi_(speaker|earpiece|virtual_speaker)' || true
++	pactl list short sources 2>/dev/null | grep -E 'lmi_(bottom_mic|top_mic|stereo_mic)' || true
++}
++
++case "${1:---setup}" in
++	--setup) setup_pulse ;;
++	--watch-routes) watch_routes ;;
++	--playback-bridge) shift; playback_bridge "${1:?playback mode required}" ;;
++	--capture-bridge) shift; capture_bridge "${1:?capture mode required}" ;;
++	--stop) stop_all ;;
++	--status) status ;;
++	--speaker) stop_playback_bridge; playback_speaker ;;
++	--earpiece) stop_playback_bridge; playback_earpiece ;;
++	--bottom-mic) stop_capture_bridge; capture_bottom ;;
++	*)
++		printf 'usage: %s [--setup|--watch-routes|--stop|--status]\n' "$0" >&2
++		exit 2
++		;;
++esac
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index f9a47e262a77..297617a2a7ec 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -281,6 +281,7 @@ config SND_SOC_ALL_CODECS
+ 	imply SND_SOC_TAS6424
+ 	imply SND_SOC_TAS675X
+ 	imply SND_SOC_TDA7419
++	imply SND_SOC_TFA9874
+ 	imply SND_SOC_TFA9879
+ 	imply SND_SOC_TFA989X
+ 	imply SND_SOC_TLV320ADC3XXX
+@@ -2295,6 +2296,13 @@ config SND_SOC_TDA7419
+ 	depends on I2C
+ 	select REGMAP_I2C
+ 
++config SND_SOC_TFA9874
++	tristate "NXP/Goodix TFA9874 amplifier"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Enable support for NXP/Goodix TFA9874 speaker amplifiers.
++
+ config SND_SOC_TFA9879
+ 	tristate "NXP Semiconductors TFA9879 amplifier"
+ 	depends on I2C
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3d122ace75ad..cf5d79ab2b90 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -331,6 +331,7 @@ snd-soc-tas2781-comlib-i2c-y := tas2781-comlib-i2c.o
+ snd-soc-tas2781-fmwlib-y := tas2781-fmwlib.o
+ snd-soc-tas2781-i2c-y := tas2781-i2c.o
+ snd-soc-tas2783-sdw-y := tas2783-sdw.o
++snd-soc-tfa9874-y := tfa9874.o
+ snd-soc-tfa9879-y := tfa9879.o
+ snd-soc-tfa989x-y := tfa989x.o
+ snd-soc-tlv320adc3xxx-y := tlv320adc3xxx.o
+@@ -775,6 +776,7 @@ obj-$(CONFIG_SND_SOC_TAS6424)	+= snd-soc-tas6424.o
+ obj-$(CONFIG_SND_SOC_TAS675X)	+= snd-soc-tas675x.o
+ obj-$(CONFIG_SND_SOC_TDA7419)	+= snd-soc-tda7419.o
+ obj-$(CONFIG_SND_SOC_TAS2770) += snd-soc-tas2770.o
++obj-$(CONFIG_SND_SOC_TFA9874)	+= snd-soc-tfa9874.o
+ obj-$(CONFIG_SND_SOC_TFA9879)	+= snd-soc-tfa9879.o
+ obj-$(CONFIG_SND_SOC_TFA989X)	+= snd-soc-tfa989x.o
+ obj-$(CONFIG_SND_SOC_TLV320ADC3XXX)	+= snd-soc-tlv320adc3xxx.o
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index 282a6aaa9986..aa40fe9b6ca2 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -2480,49 +2480,37 @@ static int rx_macro_mux_put(struct snd_kcontrol *kcontrol,
+ 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
+ 
+ 	aif_rst = rx->rx_port_value[widget->shift];
+-	if (!rx_port_value) {
+-		if (aif_rst == 0)
+-			return 0;
+-		if (aif_rst > RX_MACRO_AIF4_PB) {
+-			dev_err(component->dev, "%s: Invalid AIF reset\n", __func__);
+-			return 0;
+-		}
++	if (rx_port_value > RX_MACRO_AIF4_PB) {
++		dev_err(component->dev,
++			"%s:Invalid AIF_ID for RX_MACRO MUX %d\n",
++			__func__, rx_port_value);
++		return -EINVAL;
+ 	}
+-	rx->rx_port_value[widget->shift] = rx_port_value;
++	if (aif_rst > RX_MACRO_AIF4_PB) {
++		dev_err(component->dev, "%s: Invalid AIF reset\n", __func__);
++		return -EINVAL;
++	}
++	if (rx_port_value == aif_rst)
++		return 0;
+ 
+-	switch (rx_port_value) {
+-	case 0:
+-		/*
+-		 * active_ch_cnt and active_ch_mask use DAI IDs (RX_MACRO_MAX_DAIS).
+-		 * active_ch_cnt == 0 was tested in if() above.
+-		 */
++	if (aif_rst) {
+ 		dai_id = aif_rst - 1;
+-		if (rx->active_ch_cnt[dai_id]) {
+-			clear_bit(widget->shift, &rx->active_ch_mask[dai_id]);
++		if (test_and_clear_bit(widget->shift, &rx->active_ch_mask[dai_id]) &&
++		    rx->active_ch_cnt[dai_id])
+ 			rx->active_ch_cnt[dai_id]--;
+-		}
+-		break;
+-	case 1:
+-	case 2:
+-	case 3:
+-	case 4:
+-		/* active_ch_cnt and active_ch_mask use DAI IDs (WSA_MACRO_MAX_DAIS). */
++	}
++
++	if (rx_port_value) {
+ 		dai_id = rx_port_value - 1;
+-		set_bit(widget->shift, &rx->active_ch_mask[dai_id]);
+-		rx->active_ch_cnt[dai_id]++;
+-		break;
+-	default:
+-		dev_err(component->dev,
+-			"%s:Invalid AIF_ID for RX_MACRO MUX %d\n",
+-			__func__, rx_port_value);
+-		goto err;
++		if (!test_and_set_bit(widget->shift, &rx->active_ch_mask[dai_id]))
++			rx->active_ch_cnt[dai_id]++;
+ 	}
+ 
++	rx->rx_port_value[widget->shift] = rx_port_value;
+ 	snd_soc_dapm_mux_update_power(widget->dapm, kcontrol,
+ 					rx_port_value, e, update);
++
+ 	return 0;
+-err:
+-	return -EINVAL;
+ }
+ 
+ static const struct snd_kcontrol_new rx_macro_rx0_mux =
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index a8e83eb60ba2..293cb2e19099 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -889,19 +889,23 @@ static int tx_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
+ 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+ 
+ 	if (enable) {
+-		if (tx->active_decimator[dai_id] == dec_id)
++		if (test_and_set_bit(dec_id, &tx->active_ch_mask[dai_id]))
+ 			return 0;
+ 
+-		set_bit(dec_id, &tx->active_ch_mask[dai_id]);
+ 		tx->active_ch_cnt[dai_id]++;
+ 		tx->active_decimator[dai_id] = dec_id;
+ 	} else {
+-		if (tx->active_decimator[dai_id] == -1)
++		if (!test_and_clear_bit(dec_id, &tx->active_ch_mask[dai_id]))
+ 			return 0;
+ 
+-		tx->active_ch_cnt[dai_id]--;
+-		clear_bit(dec_id, &tx->active_ch_mask[dai_id]);
+-		tx->active_decimator[dai_id] = -1;
++		if (tx->active_ch_cnt[dai_id])
++			tx->active_ch_cnt[dai_id]--;
++
++		if (tx->active_ch_cnt[dai_id])
++			tx->active_decimator[dai_id] = find_first_bit(&tx->active_ch_mask[dai_id],
++								      TX_MACRO_DEC_MAX);
++		else
++			tx->active_decimator[dai_id] = -1;
+ 	}
+ 	snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, enable, update);
+ 
+diff --git a/sound/soc/codecs/lpass-wsa-macro.c b/sound/soc/codecs/lpass-wsa-macro.c
+index cfd2ac0a6cda..a7260ccbaac3 100644
+--- a/sound/soc/codecs/lpass-wsa-macro.c
++++ b/sound/soc/codecs/lpass-wsa-macro.c
+@@ -2714,7 +2714,7 @@ static int wsa_macro_probe(struct platform_device *pdev)
+ 
+ 	base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(base))
+-		return PTR_ERR(base);
++		return dev_err_probe(dev, PTR_ERR(base), "unable to map registers\n");
+ 
+ 	wsa->codec_version = lpass_macro_get_codec_version();
+ 	struct reg_default *reg_defaults __free(kfree) = NULL;
+@@ -2766,7 +2766,7 @@ static int wsa_macro_probe(struct platform_device *pdev)
+ 
+ 	wsa->regmap = devm_regmap_init_mmio(dev, base, reg_config);
+ 	if (IS_ERR(wsa->regmap))
+-		return PTR_ERR(wsa->regmap);
++		return dev_err_probe(dev, PTR_ERR(wsa->regmap), "unable to init regmap\n");
+ 
+ 	dev_set_drvdata(dev, wsa);
+ 
+diff --git a/sound/soc/codecs/tfa9874.c b/sound/soc/codecs/tfa9874.c
+new file mode 100644
+index 000000000000..8c47dc266d79
+--- /dev/null
++++ b/sound/soc/codecs/tfa9874.c
+@@ -0,0 +1,474 @@
++// SPDX-License-Identifier: GPL-2.0-only
++//
++// ASoC driver for NXP/Goodix TFA9874 speaker amplifier
++
++#include <linux/bitfield.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#define TFA9874_SYS_CTRL		0x00
++#define TFA9874_SYS_CTRL_PWDN		0
++#define TFA9874_SYS_CTRL_I2CR		1
++#define TFA9874_SYS_CTRL_AMPE		3
++#define TFA9874_SYS_CTRL_DCA		4
++#define TFA9874_SYS_CTRL1		0x01
++#define TFA9874_SYS_CTRL1_MANSCONF	BIT(2)
++#define TFA9874_AUDIO_CTR		0x02
++#define TFA9874_AUDIO_CTR_AUDFS_MSK	GENMASK(3, 0)
++#define TFA9874_AUDIO_CTR_DPSA		BIT(7)
++#define TFA9874_REVISION		0x03
++#define TFA9874_REVISION_REV_MSK	GENMASK(7, 0)
++#define TFA9874_REVISION_ID		0x74
++#define TFA9874_KEY1			0x0f
++#define TFA9874_TDM_CONFIG0		0x20
++#define TFA9874_TDM_CONFIG0_TDME	BIT(4)
++#define TFA9874_TDM_CONFIG0_TDMCLINV	BIT(6)
++#define TFA9874_TDM_CONFIG0_TDMNBCK_MSK	GENMASK(15, 12)
++#define TFA9874_TDM_CONFIG1		0x21
++#define TFA9874_TDM_CONFIG1_TDMSLOTS_MSK GENMASK(3, 0)
++#define TFA9874_TDM_CONFIG1_TDMSLLN_MSK	GENMASK(8, 4)
++#define TFA9874_TDM_CONFIG1_TDMBRMG_MSK	GENMASK(13, 9)
++#define TFA9874_TDM_CONFIG1_TDMDEL	BIT(14)
++#define TFA9874_TDM_CONFIG2		0x22
++#define TFA9874_TDM_CONFIG2_TDMSSIZE_MSK GENMASK(6, 2)
++#define TFA9874_TDM_CONFIG3		0x23
++#define TFA9874_TDM_CONFIG3_TDMSPKE	BIT(0)
++#define TFA9874_TDM_CONFIG3_TDMDCE	BIT(1)
++#define TFA9874_TDM_CONFIG6		0x26
++#define TFA9874_TDM_CONFIG6_TDMSPKS_MSK	GENMASK(3, 0)
++#define TFA9874_KEY1_UNLOCK		0x5a6b
++#define TFA9874_KEY2_PROTECTED_MSB	0xa0
++#define TFA9874_KEY2			0xa1
++#define TFA9874_KEY2_VALUE		0x005a
++#define TFA9874_KEY2_XOR		0x005a
++#define TFA9874_KEY2_READBACK		0xfb
++
++struct tfa9874 {
++	struct regmap *regmap;
++	struct gpio_desc *reset_gpiod;
++};
++
++static const unsigned int tfa9874_rates[] = {
++	8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 96000,
++};
++
++static int tfa9874_find_sample_rate(unsigned int rate)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(tfa9874_rates); ++i)
++		if (tfa9874_rates[i] == rate)
++			return i;
++
++	return -EINVAL;
++}
++
++static int tfa9874_set_tdm_bitwidth(struct snd_soc_component *component,
++					    unsigned int width, unsigned int channels)
++{
++	unsigned int nbck, slot_len, sample_size, bits_remaining;
++	int ret;
++
++	switch (width) {
++	case 16:
++		nbck = 0;
++		slot_len = 15;
++		sample_size = 15;
++		break;
++	case 24:
++	case 32:
++		nbck = 2;
++		slot_len = 31;
++		sample_size = 23;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (channels < 1 || channels > 4)
++		return -EINVAL;
++
++	bits_remaining = slot_len - sample_size;
++
++	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG0,
++					     TFA9874_TDM_CONFIG0_TDMNBCK_MSK,
++					     FIELD_PREP(TFA9874_TDM_CONFIG0_TDMNBCK_MSK, nbck));
++	if (ret)
++		return ret;
++
++	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG1,
++					     TFA9874_TDM_CONFIG1_TDMSLOTS_MSK |
++					     TFA9874_TDM_CONFIG1_TDMSLLN_MSK |
++					     TFA9874_TDM_CONFIG1_TDMBRMG_MSK,
++					     FIELD_PREP(TFA9874_TDM_CONFIG1_TDMSLOTS_MSK, channels - 1) |
++					     FIELD_PREP(TFA9874_TDM_CONFIG1_TDMSLLN_MSK, slot_len) |
++					     FIELD_PREP(TFA9874_TDM_CONFIG1_TDMBRMG_MSK, bits_remaining));
++	if (ret)
++		return ret;
++
++	return snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG2,
++					     TFA9874_TDM_CONFIG2_TDMSSIZE_MSK,
++					     FIELD_PREP(TFA9874_TDM_CONFIG2_TDMSSIZE_MSK, sample_size));
++}
++
++static int tfa9874_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	struct snd_soc_component *component = dai->component;
++	unsigned int clkinv, delay;
++	int ret;
++
++	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
++	case SND_SOC_DAIFMT_CBC_CFC:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
++	case SND_SOC_DAIFMT_NB_NF:
++		clkinv = 0;
++		break;
++	case SND_SOC_DAIFMT_IB_NF:
++		clkinv = TFA9874_TDM_CONFIG0_TDMCLINV;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
++	case SND_SOC_DAIFMT_I2S:
++		delay = TFA9874_TDM_CONFIG1_TDMDEL;
++		break;
++	case SND_SOC_DAIFMT_LEFT_J:
++		delay = 0;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG0,
++					     TFA9874_TDM_CONFIG0_TDMCLINV, clkinv);
++	if (ret)
++		return ret;
++
++	return snd_soc_component_update_bits(component, TFA9874_TDM_CONFIG1,
++					     TFA9874_TDM_CONFIG1_TDMDEL, delay);
++}
++
++static int tfa9874_hw_params(struct snd_pcm_substream *substream,
++				     struct snd_pcm_hw_params *params,
++				     struct snd_soc_dai *dai)
++{
++	struct snd_soc_component *component = dai->component;
++	int sr, ret;
++
++	sr = tfa9874_find_sample_rate(params_rate(params));
++	if (sr < 0)
++		return sr;
++
++	ret = snd_soc_component_update_bits(component, TFA9874_AUDIO_CTR,
++					     TFA9874_AUDIO_CTR_AUDFS_MSK,
++					     FIELD_PREP(TFA9874_AUDIO_CTR_AUDFS_MSK, sr));
++	if (ret)
++		return ret;
++
++	return tfa9874_set_tdm_bitwidth(component, params_width(params),
++					     params_channels(params));
++}
++
++static const struct snd_soc_dai_ops tfa9874_dai_ops = {
++	.set_fmt = tfa9874_set_fmt,
++	.hw_params = tfa9874_hw_params,
++};
++
++#define TFA9874_RATES		SNDRV_PCM_RATE_8000_96000
++#define TFA9874_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | \
++				 SNDRV_PCM_FMTBIT_S24_LE | \
++				 SNDRV_PCM_FMTBIT_S32_LE)
++
++static struct snd_soc_dai_driver tfa9874_dai = {
++	.name = "tfa9874-hifi",
++	.playback = {
++		.stream_name	= "HiFi Playback",
++		.formats	= TFA9874_FORMATS,
++		.rates		= TFA9874_RATES,
++		.rate_min	= 8000,
++		.rate_max	= 96000,
++		.channels_min	= 1,
++		.channels_max	= 4,
++	},
++	.ops = &tfa9874_dai_ops,
++};
++
++static const struct snd_soc_dapm_widget tfa9874_dapm_widgets[] = {
++	SND_SOC_DAPM_OUTPUT("OUT"),
++	SND_SOC_DAPM_SUPPLY("POWER", TFA9874_SYS_CTRL, TFA9874_SYS_CTRL_PWDN, 1, NULL, 0),
++	SND_SOC_DAPM_SUPPLY("DCA", TFA9874_SYS_CTRL, TFA9874_SYS_CTRL_DCA, 0, NULL, 0),
++	SND_SOC_DAPM_SUPPLY("TDM", TFA9874_TDM_CONFIG0, 4, 0, NULL, 0),
++	SND_SOC_DAPM_OUT_DRV("AMPE", TFA9874_SYS_CTRL, TFA9874_SYS_CTRL_AMPE, 0, NULL, 0),
++	SND_SOC_DAPM_AIF_IN("AIFIN", "HiFi Playback", 0, SND_SOC_NOPM, 0, 0),
++};
++
++static const struct snd_soc_dapm_route tfa9874_dapm_routes[] = {
++	{ "OUT", NULL, "AMPE" },
++	{ "AMPE", NULL, "POWER" },
++	{ "AMPE", NULL, "DCA" },
++	{ "AMPE", NULL, "TDM" },
++	{ "AMPE", NULL, "AIFIN" },
++};
++
++static const struct snd_soc_component_driver tfa9874_component = {
++	.dapm_widgets		= tfa9874_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(tfa9874_dapm_widgets),
++	.dapm_routes		= tfa9874_dapm_routes,
++	.num_dapm_routes	= ARRAY_SIZE(tfa9874_dapm_routes),
++	.use_pmdown_time	= 1,
++	.endianness		= 1,
++};
++
++static const struct reg_sequence tfa9874_init_0a74[] = {
++	{ 0x02, 0x22a8 },
++	{ 0x51, 0x0020 },
++	{ 0x52, 0x57dc },
++	{ 0x58, 0x16a4 },
++	{ 0x61, 0x0110 },
++	{ 0x66, 0x0701 },
++	{ 0x6f, 0x00a3 },
++	{ 0x70, 0x07f8 },
++	{ 0x73, 0x0007 },
++	{ 0x74, 0x5068 },
++	{ 0x75, 0x0d28 },
++	{ 0x83, 0x0594 },
++	{ 0x84, 0x0001 },
++	{ 0x85, 0x0001 },
++	{ 0x88, 0x0000 },
++	{ 0xc4, 0x2001 },
++};
++
++static const struct reg_sequence tfa9874_init_0b74[] = {
++	{ 0x02, 0x22a8 },
++	{ 0x51, 0x0020 },
++	{ 0x52, 0x57dc },
++	{ 0x58, 0x16a4 },
++	{ 0x61, 0x0110 },
++	{ 0x66, 0x0701 },
++	{ 0x6f, 0x00a3 },
++	{ 0x70, 0x07f8 },
++	{ 0x73, 0x0047 },
++	{ 0x74, 0x5068 },
++	{ 0x75, 0x0d28 },
++	{ 0x83, 0x0595 },
++	{ 0x84, 0x0001 },
++	{ 0x85, 0x0001 },
++	{ 0x88, 0x0000 },
++	{ 0xc4, 0x2001 },
++};
++
++static const struct reg_sequence tfa9874_init_0c74[] = {
++	{ 0x02, 0x22c8 },
++	{ 0x52, 0x57dc },
++	{ 0x53, 0x003e },
++	{ 0x56, 0x0400 },
++	{ 0x61, 0x0110 },
++	{ 0x6f, 0x00a5 },
++	{ 0x70, 0x07f8 },
++	{ 0x73, 0x0047 },
++	{ 0x74, 0x5098 },
++	{ 0x75, 0x8d28 },
++	{ 0x80, 0x0000 },
++	{ 0x83, 0x0799 },
++	{ 0x84, 0x0081 },
++};
++
++static const struct regmap_config tfa9874_regmap = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.max_register = 0xff,
++	.cache_type = REGCACHE_RBTREE,
++};
++
++static int tfa9874_unlock_protected_regs(struct regmap *regmap)
++{
++	unsigned int val;
++	int ret;
++
++	ret = regmap_write(regmap, TFA9874_KEY1, TFA9874_KEY1_UNLOCK);
++	if (ret)
++		return ret;
++
++	ret = regmap_read(regmap, TFA9874_KEY2_READBACK, &val);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(regmap, TFA9874_KEY2_PROTECTED_MSB,
++			   (val ^ TFA9874_KEY2_XOR) & 0xffff);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(regmap, TFA9874_KEY1, TFA9874_KEY1_UNLOCK);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(regmap, TFA9874_KEY2, TFA9874_KEY2_VALUE);
++	if (ret)
++		return ret;
++
++	return regmap_write(regmap, TFA9874_KEY1, 0x0000);
++}
++
++static int tfa9874_write_init_sequence(struct device *dev, struct regmap *regmap,
++				       unsigned int revision)
++{
++	const struct reg_sequence *sequence;
++	unsigned int sequence_len;
++	int ret;
++
++	ret = tfa9874_unlock_protected_regs(regmap);
++	if (ret)
++		return ret;
++
++	switch (revision) {
++	case 0x0a74:
++		sequence = tfa9874_init_0a74;
++		sequence_len = ARRAY_SIZE(tfa9874_init_0a74);
++		break;
++	case 0x0b74:
++		sequence = tfa9874_init_0b74;
++		sequence_len = ARRAY_SIZE(tfa9874_init_0b74);
++		break;
++	case 0x0c74:
++		sequence = tfa9874_init_0c74;
++		sequence_len = ARRAY_SIZE(tfa9874_init_0c74);
++		break;
++	default:
++		dev_warn(dev, "unknown TFA9874 revision %#x, using latest init sequence\n", revision);
++		sequence = tfa9874_init_0c74;
++		sequence_len = ARRAY_SIZE(tfa9874_init_0c74);
++		break;
++	}
++
++	ret = regmap_multi_reg_write(regmap, sequence, sequence_len);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(regmap, TFA9874_AUDIO_CTR,
++					 TFA9874_AUDIO_CTR_DPSA, 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(regmap, TFA9874_SYS_CTRL1,
++					 TFA9874_SYS_CTRL1_MANSCONF,
++					 TFA9874_SYS_CTRL1_MANSCONF);
++	if (ret)
++		return ret;
++
++	ret = regmap_update_bits(regmap, TFA9874_TDM_CONFIG3,
++				 TFA9874_TDM_CONFIG3_TDMSPKE |
++				 TFA9874_TDM_CONFIG3_TDMDCE,
++				 TFA9874_TDM_CONFIG3_TDMSPKE);
++	if (ret)
++		return ret;
++
++	return regmap_update_bits(regmap, TFA9874_TDM_CONFIG6,
++				  TFA9874_TDM_CONFIG6_TDMSPKS_MSK, 0);
++}
++
++static void tfa9874_hw_reset(struct tfa9874 *tfa9874)
++{
++	if (!tfa9874->reset_gpiod)
++		return;
++
++	gpiod_set_value_cansleep(tfa9874->reset_gpiod, 1);
++	usleep_range(10000, 12000);
++	gpiod_set_value_cansleep(tfa9874->reset_gpiod, 0);
++	usleep_range(10000, 12000);
++}
++
++static int tfa9874_i2c_probe(struct i2c_client *i2c)
++{
++	struct device *dev = &i2c->dev;
++	struct tfa9874 *tfa9874;
++	unsigned int val, revision;
++	int ret;
++
++	tfa9874 = devm_kzalloc(dev, sizeof(*tfa9874), GFP_KERNEL);
++	if (!tfa9874)
++		return -ENOMEM;
++
++	i2c_set_clientdata(i2c, tfa9874);
++
++	tfa9874->reset_gpiod = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(tfa9874->reset_gpiod))
++		return dev_err_probe(dev, PTR_ERR(tfa9874->reset_gpiod),
++				     "failed to get reset GPIO\n");
++
++	tfa9874->regmap = devm_regmap_init_i2c(i2c, &tfa9874_regmap);
++	if (IS_ERR(tfa9874->regmap))
++		return PTR_ERR(tfa9874->regmap);
++
++	tfa9874_hw_reset(tfa9874);
++
++	regcache_cache_bypass(tfa9874->regmap, true);
++
++	ret = regmap_read(tfa9874->regmap, TFA9874_REVISION, &val);
++	if (ret) {
++		dev_err(dev, "failed to read revision number: %d\n", ret);
++		return ret;
++	}
++
++	revision = val & 0xffff;
++	if ((revision & TFA9874_REVISION_REV_MSK) != TFA9874_REVISION_ID) {
++		dev_err(dev, "invalid revision number, expected %#x, got %#x\n",
++			TFA9874_REVISION_ID,
++			(unsigned int)(revision & TFA9874_REVISION_REV_MSK));
++		return -ENODEV;
++	}
++
++	ret = regmap_write(tfa9874->regmap, TFA9874_SYS_CTRL,
++			   BIT(TFA9874_SYS_CTRL_I2CR));
++	if (ret) {
++		dev_err(dev, "failed to reset I2C registers: %d\n", ret);
++		return ret;
++	}
++
++	ret = tfa9874_write_init_sequence(dev, tfa9874->regmap, revision);
++	if (ret) {
++		dev_err(dev, "failed to initialize registers: %d\n", ret);
++		return ret;
++	}
++
++	regcache_cache_bypass(tfa9874->regmap, false);
++
++	return devm_snd_soc_register_component(dev, &tfa9874_component,
++					       &tfa9874_dai, 1);
++}
++
++static const struct i2c_device_id tfa9874_i2c_id[] = {
++	{ "tfa9874" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, tfa9874_i2c_id);
++
++static const struct of_device_id tfa9874_of_match[] = {
++	{ .compatible = "nxp,tfa9874" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, tfa9874_of_match);
++
++static struct i2c_driver tfa9874_i2c_driver = {
++	.driver = {
++		.name = "tfa9874",
++		.of_match_table = tfa9874_of_match,
++	},
++	.probe = tfa9874_i2c_probe,
++	.id_table = tfa9874_i2c_id,
++};
++module_i2c_driver(tfa9874_i2c_driver);
++
++MODULE_DESCRIPTION("ASoC NXP/Goodix TFA9874 speaker amplifier driver");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/codecs/wcd-mbhc-v2.c b/sound/soc/codecs/wcd-mbhc-v2.c
+index bb0c8478a8eb..abfebe7ff82b 100644
+--- a/sound/soc/codecs/wcd-mbhc-v2.c
++++ b/sound/soc/codecs/wcd-mbhc-v2.c
+@@ -292,6 +292,18 @@ static void wcd_micbias_disable(struct wcd_mbhc *mbhc)
+ static void wcd_mbhc_report_plug_removal(struct wcd_mbhc *mbhc,
+ 					 enum snd_jack_types jack_type)
+ {
++	/*
++	 * A lineout ("extension cable") classification can be reported on top
++	 * of an existing headphone one, leaving both SND_JACK_HEADPHONE and
++	 * SND_JACK_LINEOUT set.  Removal is derived from current_plug
++	 * (HIGH_HPH -> SND_JACK_LINEOUT) and previously cleared only the
++	 * lineout bit, so the stale headphone bit kept the jack stuck on
++	 * after unplug (speaker stays muted/unavailable) on Xiaomi lmi
++	 * (sm8250 + wcd938x).  Clear both bits for LINEOUT removals.
++	 */
++	if (jack_type == SND_JACK_LINEOUT)
++		jack_type |= SND_JACK_HEADPHONE;
++
+ 	mbhc->hph_status &= ~jack_type;
+ 	/*
+ 	 * cancel possibly scheduled btn work and
+@@ -393,6 +405,17 @@ static void wcd_mbhc_report_plug_insertion(struct wcd_mbhc *mbhc,
+ 		}
+ 	}
+ 
++	/*
++	 * Report a lineout ("extension cable") plug as headphones as well, so
++	 * userspace (UCM/WirePlumber) still exposes a usable output port for
++	 * 3.5mm plugs that the ADC classifies as lineout -- common with some
++	 * headsets on lmi whose mic line reads high impedance.  The output
++	 * path (HPHL/HPHR) is identical, and the removal path clears both
++	 * bits again (see wcd_mbhc_report_plug_removal).
++	 */
++	if (jack_type == SND_JACK_LINEOUT)
++		jack_type |= SND_JACK_HEADPHONE;
++
+ 	mbhc->hph_status |= jack_type;
+ 
+ 	if (jack_type == SND_JACK_HEADPHONE && mbhc->mbhc_cb->mbhc_micb_ramp_control)
+@@ -892,6 +915,10 @@ static int wcd_measure_adc_continuous(struct wcd_mbhc *mbhc)
+ 	/* Get voltage from ADC result */
+ 	output_mv = wcd_get_voltage_from_adc(adc_result, wcd_mbhc_get_micbias(mbhc));
+ 
++	dev_info(mbhc->dev,
++		 "[dbg] measure_adc_continuous adc_result=0x%x micbias=%d output_mv=%d\n",
++		 adc_result, wcd_mbhc_get_micbias(mbhc), output_mv);
++
+ 	return output_mv;
+ }
+ 
+@@ -1021,6 +1048,9 @@ static int wcd_mbhc_adc_get_hs_thres(struct wcd_mbhc *mbhc)
+ 		hs_threshold = ((WCD_MBHC_ADC_HS_THRESHOLD_MV *
+ 			micbias_mv) / WCD_MBHC_ADC_MICBIAS_MV);
+ 	}
++	dev_info(mbhc->dev,
++		 "[dbg] hs_thres micbias=%d cfg_hs_thr=%d cfg_micb=%d -> %d\n",
++		 micbias_mv, mbhc->cfg->hs_thr, mbhc->cfg->micb_mv, hs_threshold);
+ 	return hs_threshold;
+ }
+ 
+@@ -1095,6 +1125,10 @@ static int wcd_mbhc_get_plug_from_adc(struct wcd_mbhc *mbhc, int adc_result)
+ 	else
+ 		plug_type = MBHC_PLUG_TYPE_HEADSET;
+ 
++	dev_info(mbhc->dev,
++		 "[dbg] get_plug_from_adc adc_result=%d hph_thr=%u hs_thr=%u -> plug_type=%d\n",
++		 adc_result, hph_thr, hs_thr, plug_type);
++
+ 	return plug_type;
+ }
+ 
+@@ -1470,14 +1504,14 @@ int wcd_dt_parse_mbhc_data(struct device *dev, struct wcd_mbhc_config *cfg)
+ 	ret = of_property_read_u32(np, "qcom,mbhc-headset-vthreshold-microvolt",
+ 				   &microvolt);
+ 	if (ret)
+-		dev_dbg(dev, "missing qcom,mbhc-hs-mic-max-vthreshold--microvolt in dt node\n");
++		dev_info(dev, "missing qcom,mbhc-hs-mic-max-vthreshold--microvolt in dt node\n");
+ 	else
+ 		cfg->hs_thr = microvolt/1000;
+ 
+ 	ret = of_property_read_u32(np, "qcom,mbhc-headphone-vthreshold-microvolt",
+ 				   &microvolt);
+ 	if (ret)
+-		dev_dbg(dev, "missing qcom,mbhc-hs-mic-min-vthreshold-microvolt	entry\n");
++		dev_info(dev, "missing qcom,mbhc-hs-mic-min-vthreshold-microvolt	entry\n");
+ 	else
+ 		cfg->hph_thr = microvolt/1000;
+ 
+diff --git a/sound/soc/codecs/wcd938x.c b/sound/soc/codecs/wcd938x.c
+index 9a9ea37ecab3..6f8f73de1093 100644
+--- a/sound/soc/codecs/wcd938x.c
++++ b/sound/soc/codecs/wcd938x.c
+@@ -175,6 +175,9 @@ struct wcd938x_priv {
+ 	int hphr_pdm_wd_int;
+ 	int hphl_pdm_wd_int;
+ 	int aux_pdm_wd_int;
++	unsigned int hphr_pdm_wd_users;
++	unsigned int hphl_pdm_wd_users;
++	unsigned int aux_pdm_wd_users;
+ 	bool comp1_enable;
+ 	bool comp2_enable;
+ 	bool ldoh;
+@@ -185,6 +188,21 @@ static const char * const wcd938x_supplies[] = {
+ 	"vdd-rxtx", "vdd-io", "vdd-buck", "vdd-mic-bias",
+ };
+ 
++static void wcd938x_pdm_wd_irq_get(int irq, unsigned int *users)
++{
++	if ((*users)++ == 0)
++		enable_irq(irq);
++}
++
++static void wcd938x_pdm_wd_irq_put(int irq, unsigned int *users)
++{
++	if (!*users)
++		return;
++
++	if (--(*users) == 0)
++		disable_irq_nosync(irq);
++}
++
+ static const SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(ear_pa_gain, 600, -1800);
+ static const DECLARE_TLV_DB_SCALE(line_gain, -3000, 150, 0);
+ static const SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(analog_gain, 0, 3000);
+@@ -742,10 +760,12 @@ static int wcd938x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
+ 			snd_soc_component_write_field(component, WCD938X_ANA_RX_SUPPLIES,
+ 					WCD938X_REGULATOR_MODE_MASK,
+ 					WCD938X_REGULATOR_MODE_CLASS_AB);
+-		enable_irq(wcd938x->hphr_pdm_wd_int);
++		wcd938x_pdm_wd_irq_get(wcd938x->hphr_pdm_wd_int,
++					     &wcd938x->hphr_pdm_wd_users);
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+-		disable_irq_nosync(wcd938x->hphr_pdm_wd_int);
++		wcd938x_pdm_wd_irq_put(wcd938x->hphr_pdm_wd_int,
++					     &wcd938x->hphr_pdm_wd_users);
+ 		/*
+ 		 * 7ms sleep is required if compander is enabled as per
+ 		 * HW requirement. If compander is disabled, then
+@@ -848,10 +868,12 @@ static int wcd938x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
+ 			snd_soc_component_write_field(component, WCD938X_ANA_RX_SUPPLIES,
+ 					WCD938X_REGULATOR_MODE_MASK,
+ 					WCD938X_REGULATOR_MODE_CLASS_AB);
+-		enable_irq(wcd938x->hphl_pdm_wd_int);
++		wcd938x_pdm_wd_irq_get(wcd938x->hphl_pdm_wd_int,
++					     &wcd938x->hphl_pdm_wd_users);
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+-		disable_irq_nosync(wcd938x->hphl_pdm_wd_int);
++		wcd938x_pdm_wd_irq_put(wcd938x->hphl_pdm_wd_int,
++					     &wcd938x->hphl_pdm_wd_users);
+ 		/*
+ 		 * 7ms sleep is required if compander is enabled as per
+ 		 * HW requirement. If compander is disabled, then
+@@ -916,10 +938,12 @@ static int wcd938x_codec_enable_aux_pa(struct snd_soc_dapm_widget *w,
+ 			snd_soc_component_write_field(component, WCD938X_ANA_RX_SUPPLIES,
+ 					WCD938X_REGULATOR_MODE_MASK,
+ 					WCD938X_REGULATOR_MODE_CLASS_AB);
+-		enable_irq(wcd938x->aux_pdm_wd_int);
++		wcd938x_pdm_wd_irq_get(wcd938x->aux_pdm_wd_int,
++					     &wcd938x->aux_pdm_wd_users);
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+-		disable_irq_nosync(wcd938x->aux_pdm_wd_int);
++		wcd938x_pdm_wd_irq_put(wcd938x->aux_pdm_wd_int,
++					     &wcd938x->aux_pdm_wd_users);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		/* 1 msec delay as per HW requirement */
+@@ -977,15 +1001,19 @@ static int wcd938x_codec_enable_ear_pa(struct snd_soc_dapm_widget *w,
+ 					WCD938X_REGULATOR_MODE_MASK,
+ 					WCD938X_REGULATOR_MODE_CLASS_AB);
+ 		if (wcd938x->ear_rx_path & EAR_RX_PATH_AUX)
+-			enable_irq(wcd938x->aux_pdm_wd_int);
++			wcd938x_pdm_wd_irq_get(wcd938x->aux_pdm_wd_int,
++					     &wcd938x->aux_pdm_wd_users);
+ 		else
+-			enable_irq(wcd938x->hphl_pdm_wd_int);
++			wcd938x_pdm_wd_irq_get(wcd938x->hphl_pdm_wd_int,
++					     &wcd938x->hphl_pdm_wd_users);
+ 		break;
+ 	case SND_SOC_DAPM_PRE_PMD:
+ 		if (wcd938x->ear_rx_path & EAR_RX_PATH_AUX)
+-			disable_irq_nosync(wcd938x->aux_pdm_wd_int);
++			wcd938x_pdm_wd_irq_put(wcd938x->aux_pdm_wd_int,
++					     &wcd938x->aux_pdm_wd_users);
+ 		else
+-			disable_irq_nosync(wcd938x->hphl_pdm_wd_int);
++			wcd938x_pdm_wd_irq_put(wcd938x->hphl_pdm_wd_int,
++					     &wcd938x->hphl_pdm_wd_users);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+ 		if (!wcd938x->comp1_enable)
+@@ -1920,7 +1948,7 @@ static void wcd938x_mbhc_program_btn_thr(struct snd_soc_component *component,
+ 		vth = ((btn_high[i] * 2) / 25) & 0x3F;
+ 		snd_soc_component_write_field(component, WCD938X_ANA_MBHC_BTN0 + i,
+ 					   WCD938X_MBHC_BTN_VTH_MASK, vth);
+-		dev_dbg(component->dev, "%s: btn_high[%d]: %d, vth: %d\n",
++		dev_info(component->dev, "%s: btn_high[%d]: %d, vth: %d\n",
+ 			__func__, i, btn_high[i], vth);
+ 	}
+ }
+@@ -2102,7 +2130,7 @@ static void wcd938x_mbhc_get_result_params(struct snd_soc_component *component,
+ 	else if (x1 < minCode_param[noff])
+ 		*zdet = WCD938X_ZDET_FLOATING_IMPEDANCE;
+ 
+-	dev_dbg(component->dev, "%s: d1=%d, c1=%d, x1=0x%x, z_val=%d (milliohm)\n",
++	dev_info(component->dev, "%s: d1=%d, c1=%d, x1=0x%x, z_val=%d (milliohm)\n",
+ 		__func__, d1, c1, x1, *zdet);
+ ramp_down:
+ 	i = 0;
+@@ -2145,7 +2173,7 @@ static void wcd938x_mbhc_zdet_ramp(struct snd_soc_component *component,
+ 	/* Start impedance measurement for HPH_L */
+ 	regmap_update_bits(wcd938x->regmap,
+ 			   WCD938X_ANA_MBHC_ZDET, 0x80, 0x80);
+-	dev_dbg(component->dev, "%s: ramp for HPH_L, noff = %d\n",
++	dev_info(component->dev, "%s: ramp for HPH_L, noff = %d\n",
+ 		__func__, zdet_param->noff);
+ 	wcd938x_mbhc_get_result_params(component, d1_a, zdet_param->noff, &zdet);
+ 	regmap_update_bits(wcd938x->regmap,
+@@ -2159,7 +2187,7 @@ static void wcd938x_mbhc_zdet_ramp(struct snd_soc_component *component,
+ 	/* Start impedance measurement for HPH_R */
+ 	regmap_update_bits(wcd938x->regmap,
+ 			   WCD938X_ANA_MBHC_ZDET, 0x40, 0x40);
+-	dev_dbg(component->dev, "%s: ramp for HPH_R, noff = %d\n",
++	dev_info(component->dev, "%s: ramp for HPH_R, noff = %d\n",
+ 		__func__, zdet_param->noff);
+ 	wcd938x_mbhc_get_result_params(component, d1_a, zdet_param->noff, &zdet);
+ 	regmap_update_bits(wcd938x->regmap,
+@@ -2272,7 +2300,7 @@ static void wcd938x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
+ 		*zl = z1L/1000;
+ 		wcd938x_wcd_mbhc_qfuse_cal(component, zl, 0);
+ 	}
+-	dev_dbg(component->dev, "%s: impedance on HPH_L = %d(ohms)\n",
++	dev_info(component->dev, "%s: impedance on HPH_L = %d(ohms)\n",
+ 		__func__, *zl);
+ 
+ 	/* Start of right impedance ramp and calculation */
+@@ -2304,13 +2332,13 @@ static void wcd938x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
+ 		*zr = z1R/1000;
+ 		wcd938x_wcd_mbhc_qfuse_cal(component, zr, 1);
+ 	}
+-	dev_dbg(component->dev, "%s: impedance on HPH_R = %d(ohms)\n",
++	dev_info(component->dev, "%s: impedance on HPH_R = %d(ohms)\n",
+ 		__func__, *zr);
+ 
+ 	/* Mono/stereo detection */
+ 	if ((*zl == WCD938X_ZDET_FLOATING_IMPEDANCE) &&
+ 		(*zr == WCD938X_ZDET_FLOATING_IMPEDANCE)) {
+-		dev_dbg(component->dev,
++		dev_info(component->dev,
+ 			"%s: plug type is invalid or extension cable\n",
+ 			__func__);
+ 		goto zdet_complete;
+@@ -2319,7 +2347,7 @@ static void wcd938x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
+ 	    (*zr == WCD938X_ZDET_FLOATING_IMPEDANCE) ||
+ 	    ((*zl < WCD_MONO_HS_MIN_THR) && (*zr > WCD_MONO_HS_MIN_THR)) ||
+ 	    ((*zl > WCD_MONO_HS_MIN_THR) && (*zr < WCD_MONO_HS_MIN_THR))) {
+-		dev_dbg(component->dev,
++		dev_info(component->dev,
+ 			"%s: Mono plug type with one ch floating or shorted to GND\n",
+ 			__func__);
+ 		wcd_mbhc_set_hph_type(wcd938x->wcd_mbhc, WCD_MBHC_HPH_MONO);
+@@ -2344,11 +2372,11 @@ static void wcd938x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
+ 	z_diff1 = (z1Ls > zMono) ? (z1Ls - zMono) : (zMono - z1Ls);
+ 	z_diff2 = ((*zl) > z1Ls) ? ((*zl) - z1Ls) : (z1Ls - (*zl));
+ 	if ((z_diff1 * (*zl + z1Ls)) > (z_diff2 * (z1Ls + zMono))) {
+-		dev_dbg(component->dev, "%s: stereo plug type detected\n",
++		dev_info(component->dev, "%s: stereo plug type detected\n",
+ 			__func__);
+ 		wcd_mbhc_set_hph_type(wcd938x->wcd_mbhc, WCD_MBHC_HPH_STEREO);
+ 	} else {
+-		dev_dbg(component->dev, "%s: MONO plug type detected\n",
++		dev_info(component->dev, "%s: MONO plug type detected\n",
+ 			__func__);
+ 		wcd_mbhc_set_hph_type(wcd938x->wcd_mbhc, WCD_MBHC_HPH_MONO);
+ 	}
+@@ -2413,7 +2441,7 @@ static void wcd938x_mbhc_moisture_config(struct snd_soc_component *component)
+ 
+ 	/* Do not enable moisture detection if jack type is NC */
+ 	if (!wcd938x->mbhc_cfg.hphl_swh) {
+-		dev_dbg(component->dev, "%s: disable moisture detection for NC\n",
++		dev_info(component->dev, "%s: disable moisture detection for NC\n",
+ 			__func__);
+ 		snd_soc_component_write_field(component, WCD938X_MBHC_NEW_CTL_2,
+ 				    WCD938X_M_RTH_CTL_MASK, R_OFF);
+@@ -2449,7 +2477,7 @@ static bool wcd938x_mbhc_get_moisture_status(struct snd_soc_component *component
+ 
+ 	/* Do not enable moisture detection if jack type is NC */
+ 	if (!wcd938x->mbhc_cfg.hphl_swh) {
+-		dev_dbg(component->dev, "%s: disable moisture detection for NC\n",
++		dev_info(component->dev, "%s: disable moisture detection for NC\n",
+ 			__func__);
+ 		snd_soc_component_write_field(component, WCD938X_MBHC_NEW_CTL_2,
+ 				    WCD938X_M_RTH_CTL_MASK, R_OFF);
+@@ -2522,7 +2550,7 @@ static int wcd938x_hph_impedance_get(struct snd_kcontrol *kcontrol,
+ 	mc = (struct soc_mixer_control *)(kcontrol->private_value);
+ 	hphr = mc->shift;
+ 	wcd_mbhc_get_impedance(wcd938x->wcd_mbhc, &zl, &zr);
+-	dev_dbg(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__, zl, zr);
++	dev_info(component->dev, "%s: zl=%u(ohms), zr=%u(ohms)\n", __func__, zl, zr);
+ 	ucontrol->value.integer.value[0] = hphr ? zr : zl;
+ 
+ 	return 0;
+@@ -3081,6 +3109,9 @@ static int wcd938x_soc_codec_probe(struct snd_soc_component *component)
+ 	disable_irq_nosync(wcd938x->hphr_pdm_wd_int);
+ 	disable_irq_nosync(wcd938x->hphl_pdm_wd_int);
+ 	disable_irq_nosync(wcd938x->aux_pdm_wd_int);
++	wcd938x->hphr_pdm_wd_users = 0;
++	wcd938x->hphl_pdm_wd_users = 0;
++	wcd938x->aux_pdm_wd_users = 0;
+ 
+ 	switch (variant) {
+ 	case CHIPID_WCD9380:
+@@ -3243,6 +3274,7 @@ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device
+ 	cfg->linein_th = 5000;
+ 	cfg->hs_thr = 1700;
+ 	cfg->hph_thr = 50;
++	cfg->gnd_det_en = true;
+ 
+ 	wcd_dt_parse_mbhc_data(dev, cfg);
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+index 920345609d2c..4e31477f3961 100644
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -3,6 +3,7 @@
+ // Copyright (c) 2018, Linaro Limited
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
++#include <linux/bitops.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -364,6 +365,8 @@ static int q6dma_hw_params(struct snd_pcm_substream *substream,
+ 	cfg->bit_width = params_width(params);
+ 	cfg->sample_rate = params_rate(params);
+ 	cfg->num_channels = params_channels(params);
++	if (cfg->active_channels_mask)
++		cfg->num_channels = hweight16(cfg->active_channels_mask);
+ 
+ 	return 0;
+ }
+diff --git a/sound/soc/qcom/qdsp6/q6afe.c b/sound/soc/qcom/qdsp6/q6afe.c
+index f0ff1350e9dd..2b0a204d8481 100644
+--- a/sound/soc/qcom/qdsp6/q6afe.c
++++ b/sound/soc/qcom/qdsp6/q6afe.c
+@@ -1695,7 +1695,9 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
+ 	dma_cfg->bit_width = cfg->bit_width;
+ 	dma_cfg->data_format = cfg->data_format;
+ 	dma_cfg->num_channels = cfg->num_channels;
+-	if (!cfg->active_channels_mask)
++	if (cfg->active_channels_mask)
++		dma_cfg->active_channels_mask = cfg->active_channels_mask;
++	else
+ 		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
+ }
+ EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
+diff --git a/sound/soc/qcom/qdsp6/q6routing.c b/sound/soc/qcom/qdsp6/q6routing.c
+index d076c99f197f..e20de0283578 100644
+--- a/sound/soc/qcom/qdsp6/q6routing.c
++++ b/sound/soc/qcom/qdsp6/q6routing.c
+@@ -7,7 +7,6 @@
+ #include <linux/init.h>
+ #include <linux/err.h>
+ #include <linux/module.h>
+-#include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/bitops.h>
+ #include <linux/mutex.h>
+diff --git a/sound/soc/qcom/sdw.c b/sound/soc/qcom/sdw.c
+index 6576b47a4c8c..669a293a064a 100644
+--- a/sound/soc/qcom/sdw.c
++++ b/sound/soc/qcom/sdw.c
+@@ -65,7 +65,7 @@ int qcom_snd_sdw_startup(struct snd_pcm_substream *substream)
+ {
+ 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+ 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+-	u32 rx_ch[SDW_MAX_PORTS], tx_ch[SDW_MAX_PORTS];
++	u32 rx_ch[SDW_MAX_PORTS] = {}, tx_ch[SDW_MAX_PORTS] = {};
+ 	struct sdw_stream_runtime *sruntime;
+ 	struct snd_soc_dai *codec_dai;
+ 	u32 rx_ch_cnt = 0, tx_ch_cnt = 0;
+@@ -84,9 +84,6 @@ int qcom_snd_sdw_startup(struct snd_pcm_substream *substream)
+ 		if (ret < 0 && ret != -ENOTSUPP) {
+ 			dev_err(rtd->dev, "Failed to set sdw stream on %s\n", codec_dai->name);
+ 			goto err_set_stream;
+-		} else if (ret == -ENOTSUPP) {
+-			/* Ignore unsupported */
+-			continue;
+ 		}
+ 
+ 		ret = snd_soc_dai_get_channel_map(codec_dai, &tx_ch_cnt, tx_ch,
+@@ -104,6 +101,12 @@ int qcom_snd_sdw_startup(struct snd_pcm_substream *substream)
+ 	case RX_CODEC_DMA_RX_0:
+ 	case TX_CODEC_DMA_TX_3:
+ 		if (tx_ch_cnt || rx_ch_cnt) {
++			ret = snd_soc_dai_set_channel_map(cpu_dai,
++							  tx_ch_cnt, tx_ch,
++							  rx_ch_cnt, rx_ch);
++			if (ret != 0 && ret != -ENOTSUPP)
++				goto err_set_stream;
++
+ 			for_each_rtd_codec_dais(rtd, j, codec_dai) {
+ 				ret = snd_soc_dai_set_channel_map(codec_dai,
+ 								  tx_ch_cnt, tx_ch,
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+index 76dc3a3f4a31..bd48668a7d71 100644
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -3,7 +3,9 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/slab.h>
+ #include <sound/soc.h>
+ #include <sound/soc-dapm.h>
+ #include <sound/pcm.h>
+@@ -20,7 +22,6 @@
+ 
+ struct sm8250_snd_data {
+ 	bool stream_prepared[AFE_PORT_MAX];
+-	struct snd_soc_card *card;
+ 	struct snd_soc_jack jack;
+ 	struct snd_soc_jack usb_offload_jack;
+ 	bool usb_offload_jack_setup;
+@@ -195,6 +196,7 @@ static int sm8250_platform_probe(struct platform_device *pdev)
+ 	card->dev = dev;
+ 	dev_set_drvdata(dev, card);
+ 	snd_soc_card_set_drvdata(card, data);
++
+ 	ret = qcom_snd_parse_of(card);
+ 	if (ret)
+ 		return ret;

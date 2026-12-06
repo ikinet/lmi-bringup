@@ -1,0 +1,32 @@
+# 实验产物
+logs/
+out/
+*.log
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+modules.order
+Module.symvers
+
+# 私有 / 脱敏前的原件
+*.private-orig
+*.bak
+*.bak-*
+*.orig
+*.orig-*
+
+# Python
+__pycache__/
+*.pyc
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 编辑器 / 备份
+.DS_Store
+*.swp
+*.bundle
